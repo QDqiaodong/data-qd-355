@@ -30,3 +30,14 @@ python3 -B demo.py
 ```
 
 The demo observes `adjustment_ppm=-120` for a historical measurement at time 155, `adjustment_ppm=-95` at time 120 after correction, and `calibration=None` for a current review of the measurement at time 155.
+
+## Offline recheck planning with `plan_rechecks`
+
+`CalibrationCatalog.plan_rechecks(instrument, channel, stream, requests, *, view)` turns a station's `CAL1` frame stream into a point assignment for pending recheck items. `stream` is a blocking binary stream exposing only short-read-capable `read(n)` (empty bytes mean EOF) with at most 32 frames; an empty stream is legal. Each frame is `CAL1`, a big-endian uint32 compressed length in `[1, 8388608]`, and exactly one complete gzip member of that length; its plaintext is 1–3,000,000 fixed 24-byte records `(uint64 point id, uint64 time, int64 value)` with positive, strictly increasing ids inside the frame.
+
+The return is `(assignments, issues)`, both tuples. `issues` lists `(frame_number, reason)` in stream order with reasons `bad_gzip` (corrupt, incomplete, or extra gzip bytes), `plain_limit` (decompressed output over 72,000,000 bytes), or `bad_rows` (empty body, truncated record, or illegal/non-increasing ids). A bad frame contributes no evidence and the parser continues at the next declared frame boundary; truncated outer headers/payloads raise `EOFError`, while bad magic, out-of-range length, or more than 32 frames raise `ValueError`. Same-number evidence is merged only across good frames: identical records are one point, any conflict makes that id unassignable everywhere.
+
+Each request is `(ids, start, stop, max_ppm, low, high)` with 1–6 distinct positive uint64 candidate ids, a catalog-style half-open nonnegative time window, a nonnegative `max_ppm`, and a signed-64 inclusive `[low, high]` value range; invalid requests raise `ValueError`. A candidate is usable only when its record time and value fall in the request ranges and the explicit `view` gives exactly one covering non-withdrawn revision whose `|adjustment_ppm| <= max_ppm`; uncovered or ambiguous points are unusable. Unknown views raise `ValueError`, retired views `ExpiredView`, and damaged catalog data `CorruptCatalog`.
+
+`assignments` follows request order with a candidate point id or `None` (a field recheck). The assignment first maximizes the number of requests matched to distinct points (each point offsets at most one recheck) and then picks the lexicographically smallest tuple, ordering `None` after every point id. Frame decoding is incremental and bounded (the plaintext is never materialized and only candidate ids are retained), so the planner completes the legal 3,000,000-record frame and over-limit frames inside a 64 MiB virtual-address-space process without writing files. `test_plan_rechecks.py` covers the acceptance scenario, error classification, tie-breaking, and catalog view behavior; `mem_probe.py` is the opt-in (`PLAN_MEM_PROBE=1`) 64 MiB subprocess probe.
+

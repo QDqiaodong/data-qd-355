@@ -7,8 +7,10 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import struct
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
+import zlib
 
 
 class CorruptCatalog(OSError):
@@ -523,3 +525,402 @@ class CalibrationCatalog:
             else:
                 fragments.append((left, right, witness))
         return "ok", fragments
+
+    def plan_rechecks(self, instrument, channel, stream, requests, *, view):
+        """Assign good stream measurement points to pending recheck requests.
+
+        The stream is a blocking binary stream exposing only ``read(n)``
+        (which may short-read; empty bytes mean EOF) containing at most 32
+        ``CAL1`` frames.  Each frame holds one complete gzip member whose
+        plaintext is fixed 24-byte records
+        ``(uint64 point id, uint64 time, int64 value)`` with positive,
+        strictly increasing ids inside the frame.
+
+        Bad frames produce an ``(frame_number, reason)`` issue and contribute
+        no evidence; processing continues with the next frame whenever the
+        declared frame length is known.  Same-number evidence is merged only
+        across good frames: byte-identical records are the same point, any
+        disagreement makes the id globally unassignable.
+
+        Returns ``(assignments, issues)`` as tuples.  ``assignments`` follows
+        request order and holds a candidate point id or ``None`` (recheck).
+        The assignment first minimizes the number of rechecks and then is the
+        lexicographically smallest one, with ``None`` ordered after every
+        point id.  Catalog lookup uses the explicit keyword-only ``view`` and
+        propagates ``ValueError``/``ExpiredView``/``CorruptCatalog``.
+        """
+        normalized = _plan_validate_requests(instrument, channel, requests)
+        wanted = set()
+        for ids, _start, _stop, _max_ppm, _low, _high in normalized:
+            wanted.update(ids)
+
+        # One explicit-view catalog read validates the view (ValueError for an
+        # unknown sequence, ExpiredView below the retirement bound) and any
+        # damaged retained data (CorruptCatalog).  Coverage is then judged with
+        # the same last-revision-wins / unique-cover rules as ``resolve``.
+        history = self.history(instrument, channel, view=view)
+        effective = {item.revision.calibration: item for item in history}
+
+        evidence = {}
+        conflicted = set()
+        issues = []
+        frame_number = 0
+        while True:
+            header = _plan_read_header(stream)
+            if header == b"":
+                break
+            frame_number += 1
+            if frame_number > _PLAN_MAX_FRAMES:
+                raise ValueError(
+                    f"stream contains more than {_PLAN_MAX_FRAMES} frames"
+                )
+            magic = header[:4]
+            compressed_length = struct.unpack(">I", header[4:8])[0]
+            if magic != _PLAN_MAGIC:
+                raise ValueError(f"invalid frame magic: {magic!r}")
+            if not (_PLAN_MIN_COMPRESSED <= compressed_length
+                    <= _PLAN_MAX_COMPRESSED):
+                raise ValueError("frame compressed length is out of range")
+
+            # The declared length delimits the frame even when its contents
+            # are bad, so reading exactly it keeps the next frame aligned.
+            compressed = _plan_read_exact(stream, compressed_length)
+            reason, frame_evidence = _plan_scan_frame(compressed, wanted)
+            if reason is not None:
+                issues.append((frame_number, reason))
+                continue
+
+            for point_id, content in frame_evidence.items():
+                if point_id in conflicted:
+                    continue
+                previous = evidence.get(point_id)
+                if previous is None:
+                    evidence[point_id] = content
+                elif previous != content:
+                    # Any disagreement between good frames invalidates the id
+                    # for every request, not just the current one.
+                    conflicted.add(point_id)
+                    evidence.pop(point_id, None)
+
+        feasible = []
+        for ids, start, stop, max_ppm, low, high in normalized:
+            candidates = []
+            for point_id in ids:
+                if point_id in conflicted:
+                    continue
+                content = evidence.get(point_id)
+                if content is None:
+                    continue
+                measured_at, measured_value = content
+                if not start <= measured_at < stop:
+                    continue
+                if not low <= measured_value <= high:
+                    continue
+                covering = [
+                    published for published in effective.values()
+                    if published.revision.adjustment_ppm is not None
+                    and published.revision.start <= measured_at
+                    < published.revision.stop
+                ]
+                if len(covering) != 1:
+                    # No coverage or ambiguous coverage at this view.
+                    continue
+                adjustment_ppm = covering[0].revision.adjustment_ppm
+                if abs(adjustment_ppm) > max_ppm:
+                    continue
+                candidates.append(point_id)
+            feasible.append(tuple(sorted(candidates)))
+
+        assignments = _plan_best_assignments(feasible)
+        return tuple(assignments), tuple(issues)
+
+
+# ---------------------------------------------------------------------------
+# Offline recheck planning: CAL1 frame stream parsing and exact assignment.
+#
+# The parser is deliberately streaming and bounded: the decompressed plaintext
+# of a frame (up to 72,000,000 bytes) is never materialized, and only records
+# whose point id is a request candidate are retained.  This keeps the working
+# set well inside a 64 MiB virtual-address-space station process.
+# ---------------------------------------------------------------------------
+
+_PLAN_MAGIC = b"CAL1"
+_PLAN_HEADER_SIZE = 8
+_PLAN_MAX_FRAMES = 32
+_PLAN_MIN_COMPRESSED = 1
+_PLAN_MAX_COMPRESSED = 8_388_608
+_PLAN_MAX_PLAIN = 72_000_000
+_PLAN_RECORD_SIZE = 24
+_PLAN_UINT64_MAX = (1 << 64) - 1
+_PLAN_INT64_MIN = -(1 << 63)
+_PLAN_INT64_MAX = (1 << 63) - 1
+_PLAN_OUTPUT_CHUNK = 1 << 18  # bounded decompressor output per call (256 KiB)
+
+_PLAN_ID_STRUCT = struct.Struct(">Q")
+_PLAN_TIME_VALUE_STRUCT = struct.Struct(">Qq")
+
+
+class _PlanBadRows(Exception):
+    """A decoded frame's rows are empty, truncated, or have illegal ids."""
+
+
+def _plan_validate_requests(instrument, channel, requests):
+    if type(instrument) is not str or not instrument or len(instrument) > 100:
+        raise ValueError("invalid instrument name")
+    if type(channel) is not str or not channel or len(channel) > 100:
+        raise ValueError("invalid channel name")
+    if not isinstance(requests, (list, tuple)) or not 1 <= len(requests) <= 64:
+        raise ValueError("requests must be a list or tuple of 1 to 64 items")
+
+    normalized = []
+    for request in requests:
+        if not isinstance(request, (list, tuple)) or len(request) != 6:
+            raise ValueError(
+                "each request must be (ids, start, stop, max_ppm, low, high)"
+            )
+        ids, start, stop, max_ppm, low, high = request
+
+        if not isinstance(ids, (list, tuple)) or not 1 <= len(ids) <= 6:
+            raise ValueError("request ids must contain 1 to 6 candidate numbers")
+        normalized_ids = []
+        seen_ids = set()
+        for point_id in ids:
+            if type(point_id) is not int or not 1 <= point_id <= _PLAN_UINT64_MAX:
+                raise ValueError("request ids must be positive uint64 integers")
+            if point_id in seen_ids:
+                raise ValueError("request ids must be distinct")
+            seen_ids.add(point_id)
+            normalized_ids.append(point_id)
+
+        if type(start) is not int or type(stop) is not int or not 0 <= start < stop:
+            raise ValueError("request time window must follow 0 <= start < stop")
+        if type(max_ppm) is not int or max_ppm < 0:
+            raise ValueError("max_ppm must be a nonnegative integer")
+        if (type(low) is not int or type(high) is not int
+                or low < _PLAN_INT64_MIN or high > _PLAN_INT64_MAX
+                or low > high):
+            raise ValueError(
+                "value range must be signed 64-bit with low <= high"
+            )
+
+        normalized.append((
+            tuple(normalized_ids), start, stop, max_ppm, low, high
+        ))
+    return tuple(normalized)
+
+
+def _plan_read_header(stream):
+    """Read one 8-byte frame header.
+
+    Returns ``b""`` for a clean EOF at a frame boundary.  A partial header
+    followed by EOF raises ``EOFError`` (outer header premature EOF).
+    """
+    first = stream.read(_PLAN_HEADER_SIZE)
+    if not first:
+        return b""
+    header = bytearray(first)
+    while len(header) < _PLAN_HEADER_SIZE:
+        chunk = stream.read(_PLAN_HEADER_SIZE - len(header))
+        if not chunk:
+            raise EOFError("premature EOF in frame header")
+        header.extend(chunk)
+    return bytes(header)
+
+
+def _plan_read_exact(stream, size):
+    """Read exactly ``size`` bytes from a short-read-capable stream.
+
+    Returns the accumulated ``bytearray`` (a bytes-like buffer accepted by
+    ``struct`` and ``zlib``) so the (up to 8 MiB) frame payload is not copied
+    a second time on return.
+    """
+    buffer = bytearray()
+    while len(buffer) < size:
+        chunk = stream.read(size - len(buffer))
+        if not chunk:
+            raise EOFError("premature EOF in frame payload")
+        buffer.extend(chunk)
+    return buffer
+
+
+def _plan_digest_output(out, carry, previous_id, wanted, found):
+    """Parse complete 24-byte records from one decompressed output chunk.
+
+    ``carry`` holds the fewer-than-24 trailing bytes of the previous chunk.
+    Returns ``(new_carry, new_previous_id)`` where the carry is fewer than 24
+    bytes.  Every record id is validated for positivity and strict increase;
+    candidate records are retained.  A violated row rule raises
+    ``_PlanBadRows``.
+    """
+    position = 0
+    length = len(out)
+
+    if carry:
+        needed = _PLAN_RECORD_SIZE - len(carry)
+        if length < needed:
+            return bytes(carry) + out, previous_id
+        merged = bytes(carry) + out[:needed]
+        point_id = _PLAN_ID_STRUCT.unpack_from(merged, 0)[0]
+        if point_id <= previous_id:
+            raise _PlanBadRows("illegal or non-increasing point id")
+        previous_id = point_id
+        if point_id in wanted:
+            measured_at, measured_value = _PLAN_TIME_VALUE_STRUCT.unpack_from(
+                merged, 8
+            )
+            found[point_id] = (measured_at, measured_value)
+        position = needed
+        carry = b""
+
+    while position + _PLAN_RECORD_SIZE <= length:
+        point_id = _PLAN_ID_STRUCT.unpack_from(out, position)[0]
+        if point_id <= previous_id:
+            raise _PlanBadRows("illegal or non-increasing point id")
+        previous_id = point_id
+        if point_id in wanted:
+            measured_at, measured_value = _PLAN_TIME_VALUE_STRUCT.unpack_from(
+                out, position + 8
+            )
+            found[point_id] = (measured_at, measured_value)
+        position += _PLAN_RECORD_SIZE
+
+    return out[position:], previous_id
+
+
+def _plan_scan_frame(compressed, wanted):
+    """Decode and validate one framed gzip member.
+
+    Returns ``(reason, found)``; ``reason`` is ``None`` for a good frame and
+    otherwise one of ``bad_gzip``, ``plain_limit``, ``bad_rows`` with
+    ``found`` set to ``None``.  Evidence from a frame that turns out bad is
+    discarded by the caller because ``found`` is only returned on success.
+
+    When a frame violates several rules the contract allows any actual error;
+    this implementation prioritizes gzip integrity, then the plaintext cap,
+    then row validity.
+    """
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)  # gzip wrapper
+    total_plain = 0
+    previous_id = 0
+    carry = b""
+    found = {}
+    row_error = False
+    data = compressed
+
+    def consume(out):
+        nonlocal carry, previous_id, row_error
+        try:
+            carry, previous_id = _plan_digest_output(
+                out, carry, previous_id, wanted, found
+            )
+        except _PlanBadRows:
+            # Keep pumping decompression so a size cap or gzip failure can
+            # still be classified; the frame is bad regardless.
+            row_error = True
+            carry = b""
+
+    try:
+        # Feed the whole declared compressed member through bounded output
+        # calls, re-feeding each unconsumed input tail.  Stop at end of the
+        # gzip member: after EOF the decoder would keep re-exposing trailing
+        # bytes as ``unconsumed_tail``; any bytes after the member are reported
+        # via ``unused_data`` below.
+        while data and not decoder.eof:
+            out = decoder.decompress(data, _PLAN_OUTPUT_CHUNK)
+            total_plain += len(out)
+            if total_plain > _PLAN_MAX_PLAIN:
+                return "plain_limit", None
+            if not row_error:
+                consume(out)
+            # The bounded call may leave unconsumed compressed input; re-feed
+            # exactly that tail before pulling further output.
+            data = decoder.unconsumed_tail
+
+        if not decoder.eof:
+            # All input was consumed without reaching the member trailer;
+            # pull any final buffered output before declaring truncation.
+            while True:
+                out = decoder.decompress(b"", _PLAN_OUTPUT_CHUNK)
+                if not out:
+                    break
+                total_plain += len(out)
+                if total_plain > _PLAN_MAX_PLAIN:
+                    return "plain_limit", None
+                if not row_error:
+                    consume(out)
+
+        if not decoder.eof:
+            # Truncated gzip member / stream ended before its trailer.
+            return "bad_gzip", None
+        if decoder.unused_data:
+            # Bytes after the single gzip member (extra member or trailing).
+            return "bad_gzip", None
+    except zlib.error:
+        # Corrupt gzip headers, deflate data, CRC or ISIZE trailer.
+        return "bad_gzip", None
+
+    if row_error or total_plain == 0 or carry:
+        # Illegal ids, empty body, or a final record shorter than 24 bytes.
+        return "bad_rows", None
+
+    return None, found
+
+
+def _plan_best_assignments(feasible):
+    """Lexicographically smallest minimum-recheck assignment.
+
+    ``feasible[i]`` is the ascending tuple of point ids request ``i`` may use.
+    A point may be assigned to at most one request.  The optimum cardinality
+    is a maximum bipartite matching; positions are then fixed left to right,
+    trying candidate ids ascending and ``None`` last, keeping the smallest
+    choice that still permits a maximum-cardinality completion.
+    """
+    request_count = len(feasible)
+
+    def maximum_matching(from_index, used_points):
+        owner = {}
+
+        def augment(request_index, seen):
+            for point_id in feasible[request_index]:
+                if point_id in used_points or point_id in seen:
+                    continue
+                seen.add(point_id)
+                current_owner = owner.get(point_id)
+                if current_owner is None or augment(current_owner, seen):
+                    owner[point_id] = request_index
+                    return True
+            return False
+
+        matched = 0
+        for index in range(from_index, request_count):
+            if augment(index, set()):
+                matched += 1
+        return matched
+
+    optimum = maximum_matching(0, frozenset())
+
+    assignment = []
+    used = set()
+    assigned_count = 0
+    for index in range(request_count):
+        chosen = None
+        for point_id in feasible[index]:  # ascending: smallest ids first
+            if point_id in used:
+                continue
+            suffix_matches = maximum_matching(index + 1, used | {point_id})
+            if assigned_count + 1 + suffix_matches == optimum:
+                chosen = point_id
+                break
+        if chosen is None:
+            # None is ordered after every point id; it is viable exactly when
+            # the prefix remains extendable to an optimum matching.
+            suffix_matches = maximum_matching(index + 1, used)
+            if assigned_count + suffix_matches != optimum:
+                # Defensive fallback: no pid choice worked either, which the
+                # invariant above guarantees cannot happen.
+                chosen = None
+        assignment.append(chosen)
+        if chosen is not None:
+            used.add(chosen)
+            assigned_count += 1
+    return tuple(assignment)
