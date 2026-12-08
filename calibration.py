@@ -636,6 +636,527 @@ class CalibrationCatalog:
 
 
 # ---------------------------------------------------------------------------
+# Two-channel synchronized comparison runs
+#
+# A run stores both raw channels as immutable fixed-width blocks.  Each block
+# contains exactly one signed 32-bit reading per grid slot; the internal
+# INT32_MIN sentinel represents an explicit instrument "not measured".  The
+# manifest is replaced atomically after every block, while block payloads are
+# fsynced and renamed before the manifest commit.  Readers never take the
+# append lock, so a writer parked in a commit callback does not block reads.
+# ---------------------------------------------------------------------------
+
+COMPARISON_BLOCK_SIZE = 8192
+COMPARISON_MAX_SLOTS = 4_194_304
+COMPARISON_MAX_READ_CELLS = 8192
+COMPARISON_MAX_READING_PPM = 500_000_000
+
+_COMPARISON_NONE_SENTINEL = -(1 << 31)
+_COMPARISON_MANIFEST_NAME = "comparison-run.json"
+_COMPARISON_LOCK_NAME = "comparison-run.lock"
+_COMPARISON_BLOCK_PREFIX = "comparison-block-"
+_COMPARISON_TEMP_PREFIX = ".comparison-tmp-"
+_COMPARISON_HEX_DIGEST_LENGTH = 64
+
+
+def _comparison_endpoint(endpoint, label):
+    if not isinstance(endpoint, (list, tuple)) or len(endpoint) != 2:
+        raise ValueError(f"{label} must be an (instrument, channel) pair")
+    instrument, channel = endpoint
+    if (type(instrument) is not str or not instrument
+            or len(instrument) > 100):
+        raise ValueError("invalid comparison instrument name")
+    if type(channel) is not str or not channel or len(channel) > 100:
+        raise ValueError("invalid comparison channel name")
+    return instrument, channel
+
+
+def _comparison_validate_interval(start, stop, slots, *, enforce_read_limit):
+    if type(start) is not int or type(stop) is not int:
+        raise ValueError("start and stop must be integer slot numbers")
+    if not 0 <= start < stop <= slots:
+        raise ValueError("comparison interval must be nonempty and within the run")
+    if enforce_read_limit and stop - start > COMPARISON_MAX_READ_CELLS:
+        raise ValueError("read intervals may contain at most 8192 slots")
+
+
+def _encode_comparison_block(values, length):
+    if not isinstance(values, (list, tuple)):
+        raise ValueError("block values must be a list or tuple")
+    if len(values) != length:
+        raise ValueError(f"expected exactly {length} readings in this block")
+
+    encoded = []
+    for reading in values:
+        if reading is None:
+            encoded.append(_COMPARISON_NONE_SENTINEL)
+        elif type(reading) is int:
+            if not (-COMPARISON_MAX_READING_PPM
+                    <= reading <= COMPARISON_MAX_READING_PPM):
+                raise ValueError("ppm reading is outside the supported range")
+            encoded.append(reading)
+        else:
+            raise ValueError("readings must be integers or None")
+    return struct.pack(f"<{length}i", *encoded)
+
+
+class _ComparisonCalibration:
+    """The unique effective calibration set for one endpoint at one view."""
+
+    def __init__(self, catalog, instrument, channel, view):
+        history = catalog.history(instrument, channel, view=view)
+
+        # The last revision published for each calibration identity replaces
+        # that identity's entire interval and adjustment, including a
+        # withdrawal (adjustment is None).
+        effective = {}
+        for published in history:
+            effective[published.revision.calibration] = published
+
+        intervals = []
+        for published in effective.values():
+            revision = published.revision
+            adjustment = revision.adjustment_ppm
+            if adjustment is not None:
+                intervals.append(
+                    (revision.start, revision.stop, adjustment)
+                )
+        self.intervals = tuple(intervals)
+        self.starts = {}
+        self.stops = {}
+        for index, (start, stop, _adjustment) in enumerate(self.intervals):
+            self.starts.setdefault(start, []).append(index)
+            self.stops.setdefault(stop, []).append(index)
+
+    def coverage(self, at):
+        return _ComparisonCoverage(self, at)
+
+
+class _ComparisonCoverage:
+    """Contiguous scan state for one calibration's covering intervals."""
+
+    def __init__(self, calibration, at):
+        self.calibration = calibration
+        self.slot = at
+        self.active = {
+            index
+            for index, (start, stop, _adjustment)
+            in enumerate(calibration.intervals)
+            if start <= at < stop
+        }
+
+    def adjustment(self):
+        if len(self.active) != 1:
+            return None
+        index = next(iter(self.active))
+        return self.calibration.intervals[index][2]
+
+    def advance(self):
+        next_slot = self.slot + 1
+        for index in self.calibration.stops.get(next_slot, ()):
+            self.active.discard(index)
+        for index in self.calibration.starts.get(next_slot, ()):
+            self.active.add(index)
+        self.slot = next_slot
+
+
+class ComparisonRun:
+    """Durable, restartable synchronized sampling run for ``ref`` and ``probe``.
+
+    Slot numbers are also catalog query times.  All measurements are judged
+    against the explicitly supplied calibration ``view``; later catalog
+    publications never change a run.
+    """
+
+    def __init__(self, catalog, directory, ref, probe, slots, *, view):
+        self.catalog = catalog
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+        self.ref = _comparison_endpoint(ref, "ref")
+        self.probe = _comparison_endpoint(probe, "probe")
+        if self.ref == self.probe:
+            raise ValueError("ref and probe must identify different channels")
+
+        if type(slots) is not int or not (
+                1 <= slots <= COMPARISON_MAX_SLOTS):
+            raise ValueError(
+                f"slots must be an integer from 1 to {COMPARISON_MAX_SLOTS}"
+            )
+        if type(view) is not int:
+            raise ValueError("view must be an integer publication sequence")
+
+        self.slots = slots
+        self.view = view
+        self.manifest_path = self.directory / _COMPARISON_MANIFEST_NAME
+        self.lock_path = self.directory / _COMPARISON_LOCK_NAME
+        self._config = {
+            "ref": list(self.ref),
+            "probe": list(self.probe),
+            "slots": slots,
+            "view": view,
+        }
+
+        if self.manifest_path.exists():
+            manifest = self._parse_manifest()
+            if manifest.get("config") != self._config:
+                raise ValueError(
+                    "ComparisonRun configuration differs from the existing directory"
+                )
+            self._validate_manifest(manifest)
+        else:
+            manifest = {
+                "version": 1,
+                "config": self._config,
+                "blocks": {"ref": [], "probe": []},
+            }
+
+        # Validate the explicit view before the run is considered usable.
+        # history() raises ValueError for an unknown view, ExpiredView for a
+        # retired view, and CorruptCatalog for damaged retained calibration.
+        _ComparisonCalibration(catalog, self.ref[0], self.ref[1], view)
+        _ComparisonCalibration(catalog, self.probe[0], self.probe[1], view)
+
+        if not self.manifest_path.exists():
+            self._atomic_json(self.manifest_path, manifest)
+        self.manifest = manifest
+
+    def _fsync_directory(self):
+        dir_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    def _atomic_bytes(self, destination, data):
+        temporary = None
+        try:
+            with NamedTemporaryFile(
+                    dir=self.directory,
+                    prefix=_COMPARISON_TEMP_PREFIX,
+                    delete=False) as file:
+                temporary = Path(file.name)
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, destination)
+            temporary = None
+            self._fsync_directory()
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def _atomic_json(self, destination, document):
+        data = json.dumps(
+            document, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        self._atomic_bytes(destination, data)
+
+    def _parse_manifest(self):
+        try:
+            raw = self.manifest_path.read_bytes()
+        except FileNotFoundError:
+            raise CorruptCatalog("comparison-run.json is missing") from None
+        except OSError as error:
+            raise CorruptCatalog("cannot read comparison-run.json") from error
+
+        try:
+            document = json.loads(raw)
+        except (ValueError, TypeError) as error:
+            raise CorruptCatalog("invalid comparison-run.json") from error
+
+        if type(document) is not dict or document.get("version") != 1:
+            raise CorruptCatalog("unsupported comparison-run manifest")
+        config = document.get("config")
+        blocks = document.get("blocks")
+        if type(config) is not dict or type(blocks) is not dict:
+            raise CorruptCatalog("invalid comparison-run manifest structure")
+        for source in ("ref", "probe"):
+            entries = blocks.get(source)
+            if type(entries) is not list:
+                raise CorruptCatalog(f"invalid {source} block list")
+        return document
+
+    def _validate_manifest(self, manifest):
+        config = manifest["config"]
+        if config != self._config:
+            raise ValueError(
+                "ComparisonRun configuration differs from the existing directory"
+            )
+        for source in ("ref", "probe"):
+            previous_end = 0
+            for entry in manifest["blocks"][source]:
+                if type(entry) is not dict:
+                    raise CorruptCatalog("invalid comparison block entry")
+                first = entry.get("first")
+                length = entry.get("length")
+                filename = entry.get("file")
+                digest = entry.get("sha256")
+                if type(first) is not int or type(length) is not int:
+                    raise CorruptCatalog("invalid comparison block coordinates")
+                if (first != previous_end
+                        or first % COMPARISON_BLOCK_SIZE != 0
+                        or not 1 <= length <= COMPARISON_BLOCK_SIZE
+                        or first + length > self.slots):
+                    raise CorruptCatalog("non-contiguous comparison block")
+                expected_length = min(
+                    COMPARISON_BLOCK_SIZE, self.slots - first
+                )
+                if length != expected_length:
+                    raise CorruptCatalog("invalid comparison block length")
+                expected_prefix = f"{_COMPARISON_BLOCK_PREFIX}{source}-"
+                if (type(filename) is not str
+                        or not filename.startswith(expected_prefix)
+                        or not filename.endswith(".bin")
+                        or "/" in filename or "\\" in filename):
+                    raise CorruptCatalog("invalid comparison block filename")
+                if (type(digest) is not str
+                        or len(digest) != _COMPARISON_HEX_DIGEST_LENGTH
+                        or any(char not in "0123456789abcdef" for char in digest)):
+                    raise CorruptCatalog("invalid comparison block digest")
+                previous_end = first + length
+
+    def _load_manifest(self):
+        manifest = self._parse_manifest()
+        self._validate_manifest(manifest)
+        return manifest
+
+    @contextmanager
+    def _run_lock(self):
+        with self.lock_path.open("ab") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
+
+    @staticmethod
+    def _cut_for(manifest):
+        cuts = []
+        for source in ("ref", "probe"):
+            entries = manifest["blocks"][source]
+            cuts.append(entries[-1]["first"] + entries[-1]["length"]
+                        if entries else 0)
+        return min(cuts)
+
+    def append(self, source, first, values, *, checkpoint=None):
+        """Append one contiguous block to ``source`` (``"ref"`` or ``"probe"``).
+
+        Returns the exclusive next slot number after the block.  Re-sending a
+        block whose coordinates and bytes are already committed returns the
+        same end coordinate without changing progress.
+        """
+        if source not in ("ref", "probe"):
+            raise ValueError('source must be "ref" or "probe"')
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError("checkpoint must be callable")
+        if type(first) is not int:
+            raise ValueError("first must be an integer slot number")
+        if (first < 0 or first % COMPARISON_BLOCK_SIZE != 0
+                or first >= self.slots):
+            raise ValueError(
+                "first must be a non-negative multiple of 8192 inside the run"
+            )
+
+        length = min(COMPARISON_BLOCK_SIZE, self.slots - first)
+        payload = _encode_comparison_block(values, length)
+        digest = sha256(payload).hexdigest()
+        block_index = first // COMPARISON_BLOCK_SIZE
+        filename = f"{_COMPARISON_BLOCK_PREFIX}{source}-{block_index:010d}.bin"
+
+        with self._run_lock():
+            manifest = self._load_manifest()
+            entries = manifest["blocks"][source]
+            existing = next(
+                (entry for entry in entries if entry["first"] == first),
+                None,
+            )
+            if existing is not None:
+                if (existing["length"] != length
+                        or existing["sha256"] != digest
+                        or existing["file"] != filename):
+                    raise ValueError(
+                        "conflicting values for an already committed block"
+                    )
+                return existing["first"] + existing["length"]
+
+            expected_first = (
+                entries[-1]["first"] + entries[-1]["length"]
+                if entries else 0
+            )
+            if first != expected_first:
+                raise ValueError("blocks must be received contiguously from zero")
+
+            block_path = self.directory / filename
+            # The complete block payload is durable in the run directory, but
+            # its manifest entry is not visible yet.
+            self._atomic_bytes(block_path, payload)
+            if checkpoint is not None:
+                checkpoint("before_commit")
+
+            entry = {
+                "first": first,
+                "length": length,
+                "file": filename,
+                "sha256": digest,
+            }
+            updated_blocks = dict(manifest["blocks"])
+            updated_blocks[source] = entries + [entry]
+            updated_manifest = {
+                "version": 1,
+                "config": manifest["config"],
+                "blocks": updated_blocks,
+            }
+
+            # Atomic manifest replacement is the commit point.  The block
+            # file and its directory entry are already fsynced.
+            self._atomic_json(self.manifest_path, updated_manifest)
+            self.manifest = updated_manifest
+
+            if checkpoint is not None:
+                checkpoint("after_commit")
+
+            return first + length
+
+    def _read_block(self, entry):
+        path = self.directory / entry["file"]
+        try:
+            payload = path.read_bytes()
+        except OSError as error:
+            raise CorruptCatalog(f"missing comparison block {entry['file']}") from error
+        if len(payload) != entry["length"] * 4:
+            raise CorruptCatalog("comparison block length mismatch")
+        if sha256(payload).hexdigest() != entry["sha256"]:
+            raise CorruptCatalog("comparison block digest mismatch")
+        try:
+            return struct.unpack(f"<{entry['length']}i", payload)
+        except struct.error as error:
+            raise CorruptCatalog("invalid comparison block encoding") from error
+
+    def _iter_differences(self, manifest, start, stop):
+        """Yield ``probe_corrected - ref_corrected`` for contiguous slots."""
+        ref_calibration = _ComparisonCalibration(
+            self.catalog, self.ref[0], self.ref[1], self.view
+        )
+        probe_calibration = _ComparisonCalibration(
+            self.catalog, self.probe[0], self.probe[1], self.view
+        )
+        ref_coverage = ref_calibration.coverage(start)
+        probe_coverage = probe_calibration.coverage(start)
+
+        ref_blocks = {
+            entry["first"]: entry for entry in manifest["blocks"]["ref"]
+        }
+        probe_blocks = {
+            entry["first"]: entry for entry in manifest["blocks"]["probe"]
+        }
+
+        first_block_index = start // COMPARISON_BLOCK_SIZE
+        last_block_index = (stop - 1) // COMPARISON_BLOCK_SIZE
+
+        for block_index in range(first_block_index, last_block_index + 1):
+            first = block_index * COMPARISON_BLOCK_SIZE
+            ref_entry = ref_blocks.get(first)
+            probe_entry = probe_blocks.get(first)
+            if ref_entry is None or probe_entry is None:
+                raise CorruptCatalog("a committed comparison block is missing")
+
+            ref_values = self._read_block(ref_entry)
+            probe_values = self._read_block(probe_entry)
+
+            local_start = max(start, first) - first
+            local_stop = min(stop, first + ref_entry["length"]) - first
+            # Both endpoints use the same deterministic grid and slot count.
+            local_stop = min(local_stop, probe_entry["length"])
+
+            for offset in range(local_start, local_stop):
+                ref_reading = ref_values[offset]
+                probe_reading = probe_values[offset]
+                ref_adjustment = ref_coverage.adjustment()
+                probe_adjustment = probe_coverage.adjustment()
+
+                if (ref_reading == _COMPARISON_NONE_SENTINEL
+                        or probe_reading == _COMPARISON_NONE_SENTINEL
+                        or ref_adjustment is None
+                        or probe_adjustment is None):
+                    yield None
+                else:
+                    yield (
+                        (probe_reading + probe_adjustment)
+                        - (ref_reading + ref_adjustment)
+                    )
+
+                ref_coverage.advance()
+                probe_coverage.advance()
+
+    def read(self, start, stop):
+        """Return ``(common_prefix_length, differences)`` for a read window.
+
+        ``differences`` is a tuple aligned with slots in
+        ``[start, min(stop, cut))``.  Each entry is an integer difference or
+        ``None`` when either raw reading, calibration coverage, or calibration
+        uniqueness is unavailable.
+        """
+        _comparison_validate_interval(
+            start, stop, self.slots, enforce_read_limit=True
+        )
+        manifest = self._load_manifest()
+        cut = self._cut_for(manifest)
+        visible_stop = min(stop, cut)
+
+        if start >= visible_stop:
+            differences = ()
+        else:
+            differences = tuple(
+                self._iter_differences(manifest, start, visible_stop)
+            )
+        return cut, differences
+
+    def screen(self, start, stop, *, limit, run_length):
+        """Classify a QC window as pending, remeasure, hold, or release."""
+        _comparison_validate_interval(
+            start, stop, self.slots, enforce_read_limit=False
+        )
+        if type(limit) is not int or limit < 0:
+            raise ValueError("limit must be a non-negative integer")
+        if type(run_length) is not int or run_length <= 0:
+            raise ValueError("run_length must be a positive integer")
+
+        manifest = self._load_manifest()
+        cut = self._cut_for(manifest)
+        if cut < stop:
+            return "pending", None
+
+        first_missing = None
+        current_run = 0
+        run_start = None
+        hold_first = None
+
+        for offset, difference in enumerate(
+                self._iter_differences(manifest, start, stop)):
+            slot = start + offset
+            if difference is None:
+                if first_missing is None:
+                    first_missing = slot
+                current_run = 0
+                run_start = None
+            elif abs(difference) > limit:
+                if current_run == 0:
+                    run_start = slot
+                current_run += 1
+                if current_run >= run_length and hold_first is None:
+                    hold_first = run_start
+            else:
+                current_run = 0
+                run_start = None
+
+        # Missing data has priority over a threshold run elsewhere in the
+        # same requested window.
+        if first_missing is not None:
+            return "remeasure", first_missing
+        if hold_first is not None:
+            return "hold", hold_first
+        return "release", None
+
+
+# ---------------------------------------------------------------------------
 # Offline recheck planning: CAL1 frame stream parsing and exact assignment.
 #
 # The parser is deliberately streaming and bounded: the decompressed plaintext
