@@ -2,6 +2,8 @@
 
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass
+from array import array
+from bisect import bisect_right
 import fcntl
 import heapq
 from hashlib import sha256
@@ -2932,3 +2934,794 @@ def _plan_best_assignments(feasible):
             used.add(chosen)
             assigned_count += 1
     return tuple(assignment)
+
+
+# ---------------------------------------------------------------------------
+# Batch recall review: per-incident evidence failure tracing and disposal.
+#
+# One directory holds exactly one incident report.  ``assess`` freezes the
+# catalog history between the two publication views by pinning the exact
+# backing files (open descriptors survive a concurrent ``compact`` that
+# unlinks the segment/snapshot inodes), consumes the single-pass ``lots``
+# iterable once into compact per-pair query arrays, and replays each queried
+# instrument/channel pair's revision stream in publication order.  The final
+# per-lot result table is a fixed-width binary file committed behind an
+# atomic JSON manifest, so a kill at the ``captured`` checkpoint leaves no
+# report while a kill at ``visible`` leaves a fully queryable one that no
+# longer needs the catalog views or the batch input.
+# ---------------------------------------------------------------------------
+
+RECALL_MANIFEST_NAME = "recall-report.json"
+RECALL_DATA_NAME = "recall-data.bin"
+RECALL_LOCK_NAME = "recall.lock"
+RECALL_TEMP_PREFIX = ".recall-"
+RECALL_TEMP_SUFFIX = ".tmp"
+RECALL_MAX_LOTS = 120_000
+RECALL_MAX_BACKUPS = 4
+RECALL_MAX_EVIDENCE = 1 + RECALL_MAX_BACKUPS
+RECALL_LOT_MAX = 1_000_000_000
+RECALL_NAME_LIMIT = 100
+RECALL_HEX_DIGEST_LENGTH = 64
+
+# Record layout (little-endian, no alignment):
+#   u32 lot id, u8 evidence count, 5 x u32 first-failure sequence (0 = None),
+#   u8 action tag, u8 lab pair i, u8 lab pair j (0xFF = absent).
+RECALL_RECORD_STRUCT = struct.Struct("<IB5IBBB")
+RECALL_RECORD_SIZE = RECALL_RECORD_STRUCT.size
+
+RECALL_TAG_RETAIN = 0
+RECALL_TAG_LAB = 1
+RECALL_TAG_QUARANTINE = 2
+RECALL_PAIR_ABSENT = 0xFF
+
+# Per-point query spool record: unsigned 64-bit time, u32 flat evidence index.
+RECALL_Q_STRUCT = struct.Struct("<QI")
+RECALL_Q_RECORD_SIZE = RECALL_Q_STRUCT.size
+RECALL_Q_SPOOL_PREFIX = ".recall-q-"
+RECALL_Q_SPOOL_SUFFIX = ".bin"
+
+
+class _RecallPairQueries:
+    """Compact aligned query arrays for one ``(instrument, channel)`` pair.
+
+    All pairs' raw points are spooled to disk during the single lot pass; only
+    the pair currently being judged is loaded into these arrays, keeping the
+    assess process inside its address-space budget at 120,000 lots.
+    """
+
+    __slots__ = ("at", "evidence", "base_ppm", "failed")
+
+    def __init__(self):
+        # Measurement times are nonnegative catalog times; unsigned 64 keeps
+        # every catalog-representable value without boxing Python ints.
+        self.at = array("Q")
+        # Flat index of the evidence slot owning each point.
+        self.evidence = array("I")
+        # Unique issued-view correction for each point (filled at baseline).
+        self.base_ppm = array("q")
+        # Per-point flag: its first failing sequence has already been recorded.
+        self.failed = bytearray()
+
+    @classmethod
+    def load_spool(cls, path):
+        queries = cls()
+        chunk_records = 8192
+        chunk_size = RECALL_Q_RECORD_SIZE * chunk_records
+        with Path(path).open("rb") as handle:
+            while True:
+                chunk = handle.read(chunk_size)
+                if not chunk:
+                    break
+                for at, evidence_index in RECALL_Q_STRUCT.iter_unpack(chunk):
+                    queries.at.append(at)
+                    queries.evidence.append(evidence_index)
+        queries.base_ppm = array("q", [0]) * len(queries.at)
+        queries.failed = bytearray(len(queries.at))
+        return queries
+
+
+class _RecallInput:
+    """Validated, compactly stored lot/evidence descriptors for one assessment.
+
+    The per-point query payloads live in per-pair spool files (see
+    ``pair_spools``); only the small per-lot/per-evidence descriptor arrays
+    stay in memory.
+    """
+
+    __slots__ = (
+        "lot_count", "lot_ids", "ev_starts", "ev_fail",
+        "ev_instruments", "pair_keys", "pair_spools",
+    )
+
+    def __init__(self):
+        self.lot_count = 0
+        self.lot_ids = array("I")
+        # ev_starts[l] is the flat evidence index where lot l begins; the
+        # final entry is the total evidence count (length lot_count + 1).
+        self.ev_starts = array("I")
+        # First-failure publication sequence per flat evidence (0 = never).
+        self.ev_fail = array("I")
+        # Two interned instrument ids per flat evidence, gauge first.
+        self.ev_instruments = array("I")
+        # pair id -> (instrument, channel); pair_spools[pid] is its query file.
+        self.pair_keys = []
+        self.pair_spools = []
+
+
+class _RecallPinnedSource:
+    """A backing JSONL file opened eagerly and verified on every pass.
+
+    The open descriptor pins the inode, so a concurrent ``compact`` that
+    commits a new bound and unlinks the old segment or orphan snapshot does
+    not change the bytes this assessment judges.  Iteration verifies the
+    line count and whole-file digest and the key sort order.
+    """
+
+    def __init__(self, path, digest, count, *, snapshot, sequence=None):
+        self.path = Path(path)
+        self.expected_digest = digest
+        self.expected_count = count
+        self.snapshot = snapshot
+        self.sequence = sequence
+        try:
+            self.handle = self.path.open("rb")
+        except OSError as error:
+            raise CorruptCatalog(
+                f"cannot open recall source {self.path.name}: {error}"
+            ) from error
+
+    def records(self):
+        """Yield ``(sequence, instrument, channel, calibration, start, stop, ppm)``."""
+        digest = sha256()
+        previous_key = None
+        count = 0
+        try:
+            self.handle.seek(0)
+            for line in self.handle:
+                digest.update(line)
+                if not line.endswith(b"\n"):
+                    raise ValueError("incomplete line")
+                envelope = json.loads(line)
+                if self.snapshot:
+                    if type(envelope) is not list or len(envelope) != 2:
+                        raise ValueError("invalid recall snapshot envelope")
+                    sequence, record_data = envelope
+                    if type(sequence) is not int or type(sequence) is bool or sequence < 1:
+                        raise ValueError("invalid recall snapshot sequence")
+                else:
+                    sequence = self.sequence
+                    record_data = envelope
+                if type(record_data) is not list or len(record_data) != 6:
+                    raise ValueError("invalid recall revision record")
+                instrument, channel, calibration, start, stop, ppm = record_data
+                key = (instrument, channel, calibration)
+                if previous_key is not None and key <= previous_key:
+                    raise ValueError("recall source record order")
+                previous_key = key
+                count += 1
+                yield (
+                    sequence, instrument, channel, calibration,
+                    start, stop, ppm,
+                )
+            if (count != self.expected_count
+                    or digest.hexdigest() != self.expected_digest):
+                raise ValueError("recall source length or digest mismatch")
+        except (ValueError, TypeError, OSError) as error:
+            raise CorruptCatalog(
+                f"invalid recall source {self.path.name}: {error}"
+            ) from error
+
+    def close(self):
+        if self.handle is not None:
+            self.handle.close()
+            self.handle = None
+
+
+def _recall_validate_point(point):
+    if not isinstance(point, (list, tuple)) or len(point) != 3:
+        raise ValueError("each evidence point must be an (instrument, channel, at) triple")
+    instrument, channel, at = point
+    if (type(instrument) is not str or not instrument
+            or len(instrument) > RECALL_NAME_LIMIT):
+        raise ValueError("invalid evidence instrument name")
+    if (type(channel) is not str or not channel
+            or len(channel) > RECALL_NAME_LIMIT):
+        raise ValueError("invalid evidence channel name")
+    if type(at) is not int or type(at) is bool or at < 0:
+        raise ValueError("evidence measurement time must be a nonnegative integer")
+    return instrument, channel, at
+
+
+def _recall_normalize_evidence(evidence):
+    """Validate one lot's ordered evidence (issued first, then 0–4 backups)."""
+    try:
+        entries = list(evidence)
+    except TypeError as error:
+        raise ValueError("evidence must be a sequence of two-point evidences") from error
+    if not 1 <= len(entries) <= RECALL_MAX_EVIDENCE:
+        raise ValueError(
+            "each lot needs the issued evidence plus zero to four backup evidences"
+        )
+    normalized = []
+    for entry in entries:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            raise ValueError("each evidence must contain exactly two points")
+        first = _recall_validate_point(entry[0])
+        second = _recall_validate_point(entry[1])
+        if first[0] == second[0]:
+            raise ValueError("the gauge and standard instrument names must differ")
+        normalized.append((first, second))
+    return normalized
+
+
+class RecallReview:
+    """One durable incident report in ``directory`` against a ``CalibrationCatalog``.
+
+    Construction opens an already committed report when present; otherwise
+    ``impact`` and ``action`` return ``None`` until ``assess`` commits.  The
+    catalog is only needed by ``assess``; reopened reports answer queries from
+    their own digest-verified table even if every original view has since been
+    retired.
+    """
+
+    def __init__(self, catalog, directory):
+        if not isinstance(catalog, CalibrationCatalog):
+            raise ValueError("catalog must be a CalibrationCatalog")
+        self.catalog = catalog
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.report_path = self.directory / RECALL_MANIFEST_NAME
+        self.data_path = self.directory / RECALL_DATA_NAME
+        self.lock_path = self.directory / RECALL_LOCK_NAME
+        self._report = None
+        self._data_handle = None
+        if self.report_path.exists():
+            self._load_report()
+
+    def close(self):
+        """Release the open data-table handle (idempotent)."""
+        if self._data_handle is not None:
+            self._data_handle.close()
+            self._data_handle = None
+
+    # -- persistence helpers --------------------------------------------
+
+    @contextmanager
+    def _lock(self):
+        with self.lock_path.open("ab") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
+
+    @staticmethod
+    def _fsync_directory(directory):
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    def _atomic_json(self, destination, document):
+        temporary = None
+        try:
+            with NamedTemporaryFile(
+                    dir=self.directory,
+                    prefix=RECALL_TEMP_PREFIX + "manifest-",
+                    suffix=RECALL_TEMP_SUFFIX, delete=False) as file:
+                temporary = Path(file.name)
+                file.write(_line(document))
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, destination)
+            temporary = None
+            self._fsync_directory(self.directory)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def _discard_staging(self):
+        for pattern in (
+            f"{RECALL_TEMP_PREFIX}*{RECALL_TEMP_SUFFIX}",
+            f"{RECALL_Q_SPOOL_PREFIX}*{RECALL_Q_SPOOL_SUFFIX}",
+        ):
+            for path in self.directory.glob(pattern):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def _load_report(self):
+        try:
+            document = json.loads(self.report_path.read_bytes())
+        except (OSError, ValueError) as error:
+            raise CorruptCatalog("invalid recall-report.json") from error
+        if type(document) is not dict or document.get("version") != 1:
+            raise CorruptCatalog("unsupported recall report")
+        issued = document.get("issued")
+        through = document.get("through")
+        lot_count = document.get("lot_count")
+        record_size = document.get("record_size")
+        data_name = document.get("data")
+        digest = document.get("sha256")
+        size = document.get("bytes")
+        if (type(issued) is not int or type(issued) is bool or issued < 0
+                or type(through) is not int or type(through) is bool
+                or through < issued
+                or type(lot_count) is not int or type(lot_count) is bool
+                or not 1 <= lot_count <= RECALL_MAX_LOTS
+                or record_size != RECALL_RECORD_SIZE
+                or data_name != RECALL_DATA_NAME
+                or not _hex(digest, RECALL_HEX_DIGEST_LENGTH)
+                or type(size) is not int or type(size) is bool
+                or size != lot_count * RECALL_RECORD_SIZE):
+            raise CorruptCatalog("invalid recall report manifest")
+        data_path = self.directory / data_name
+        try:
+            hasher = sha256()
+            total = 0
+            with data_path.open("rb") as handle:
+                while True:
+                    chunk = handle.read(1 << 20)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    total += len(chunk)
+        except OSError as error:
+            raise CorruptCatalog("missing or unreadable recall data table") from error
+        if total != size or hasher.hexdigest() != digest:
+            raise CorruptCatalog("recall data table digest mismatch")
+        self._report = document
+        self._data_handle = data_path.open("rb")
+
+    # -- assessment ------------------------------------------------------
+
+    def assess(self, lots, *, issued, through, checkpoint=None):
+        """Build and durably commit this directory's incident report.
+
+        Returns ``None`` on success.  ``lots`` is a single-traversal iterable
+        of ``(lot, evidence)``; the ``captured`` checkpoint runs after the view
+        history is frozen and before any lot is consumed, and ``visible`` runs
+        after the report is durable and queryable but before return.
+        """
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError("checkpoint must be callable")
+        if type(issued) is not int or type(issued) is bool:
+            raise ValueError("issued must be an integer publication sequence")
+        if type(through) is not int or type(through) is bool:
+            raise ValueError("through must be an integer publication sequence")
+        if not 0 <= issued <= through:
+            raise ValueError("require 0 <= issued <= through <= current_view()")
+
+        with self._lock():
+            if self.report_path.exists():
+                raise ValueError("this recall directory already has a completed report")
+            self._discard_staging()
+
+            sources = []
+            try:
+                sources, bound = self._capture_sources(issued, through)
+
+                # The two views and the history between them are determined and
+                # pinned now; the caller has not yet yielded any lot.
+                if checkpoint is not None:
+                    checkpoint("captured")
+
+                review_input = self._consume_lots(lots)
+                self._judge_all(review_input, sources, bound, issued, through)
+                digest, size = self._write_data_table(review_input)
+
+                manifest = {
+                    "version": 1,
+                    "issued": issued,
+                    "through": through,
+                    "lot_count": review_input.lot_count,
+                    "record_size": RECALL_RECORD_SIZE,
+                    "data": RECALL_DATA_NAME,
+                    "sha256": digest,
+                    "bytes": size,
+                }
+                # Atomic manifest replacement is the visibility commit point;
+                # the fixed-width data table is already fsynced and renamed.
+                self._atomic_json(self.report_path, manifest)
+                self._report = manifest
+                if self._data_handle is not None:
+                    self._data_handle.close()
+                self._data_handle = self.data_path.open("rb")
+
+                # The whole report is durable and queryable while the call has
+                # not returned; a kill here must leave the complete report.
+                if checkpoint is not None:
+                    checkpoint("visible")
+            except BaseException:
+                self._discard_staging()
+                raise
+            finally:
+                for source in sources:
+                    source.close()
+        return None
+
+    def _capture_sources(self, issued, through):
+        """Validate views and pin every backing file needed for the range."""
+        catalog = self.catalog
+        # Hold both coordination locks while reading the manifest/state and
+        # opening descriptors so a concurrent compact cannot unlink a source
+        # between the metadata read and the open (mirrors open_handoff).
+        with catalog._publishing(), catalog._compact_lock():
+            segments = catalog._segments()
+            latest = len(segments)
+            if through > latest:
+                raise ValueError("through is not a committed publication sequence")
+            state = catalog._compact_state()
+            bound = state.keep_from if state is not None else 0
+            if issued < bound:
+                raise ExpiredView(
+                    f"publication view {issued} is retired; "
+                    f"the readable lower bound is {bound}"
+                )
+
+            sources = []
+            try:
+                if state is not None and bound > 0:
+                    snapshot_path = (
+                        catalog.directory
+                        / f"{catalog.compact_snapshot_prefix}{state.name}"
+                        f"{catalog.compact_snapshot_suffix}"
+                    )
+                    sources.append(_RecallPinnedSource(
+                        snapshot_path, state.digest, state.count, snapshot=True,
+                    ))
+                # Sequences bound+1 .. through live in these segments.  The
+                # snapshot supplies the folded state at the bound; views at or
+                # below the bound are outside the allowed issued range.
+                for sequence, segment in enumerate(
+                        segments[bound:through], start=bound + 1):
+                    segment_path = catalog.directory / f"segment-{segment.name}.jsonl"
+                    sources.append(_RecallPinnedSource(
+                        segment_path, segment.digest, segment.count,
+                        snapshot=False, sequence=sequence,
+                    ))
+            except BaseException:
+                for source in sources:
+                    source.close()
+                raise
+        return sources, bound
+
+    def _consume_lots(self, lots):
+        """Traverse ``lots`` exactly once, validating and spooling its points.
+
+        Lot/evidence descriptors stay in compact arrays; every measurement
+        point is appended to a per-``(instrument, channel)`` binary spool so
+        the judging phase loads only one pair's queries at a time.
+        """
+        try:
+            iterator = iter(lots)
+        except TypeError as error:
+            raise ValueError("lots must be an iterable of (lot, evidence) pairs") from error
+
+        data = _RecallInput()
+        instrument_ids = {}
+        pair_ids = {}
+        spool_handles = {}
+        previous_lot = 0
+        lot_index = 0
+        try:
+            while True:
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    break
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    raise ValueError("each lot entry must be a (lot, evidence) pair")
+                lot, evidence = item
+                if (type(lot) is not int or type(lot) is bool
+                        or not 1 <= lot <= RECALL_LOT_MAX):
+                    raise ValueError(
+                        "lot number must be a positive integer not exceeding 1e9"
+                    )
+                if lot <= previous_lot:
+                    raise ValueError("lot numbers must be strictly increasing")
+                previous_lot = lot
+                if lot_index >= RECALL_MAX_LOTS:
+                    raise ValueError("a report may contain at most 120,000 lots")
+
+                normalized = _recall_normalize_evidence(evidence)
+
+                data.lot_ids.append(lot)
+                data.ev_starts.append(len(data.ev_fail))
+
+                for points in normalized:
+                    evidence_index = len(data.ev_fail)
+                    data.ev_fail.append(0)
+                    for instrument, channel, at in points:
+                        instrument_id = instrument_ids.get(instrument)
+                        if instrument_id is None and instrument not in instrument_ids:
+                            instrument_id = len(instrument_ids)
+                            instrument_ids[instrument] = instrument_id
+                        data.ev_instruments.append(instrument_id)
+
+                        pair_key = (instrument, channel)
+                        pair_id = pair_ids.get(pair_key)
+                        if pair_id is None and pair_key not in pair_ids:
+                            pair_id = len(data.pair_keys)
+                            pair_ids[pair_key] = pair_id
+                            data.pair_keys.append(pair_key)
+                            spool_path = (
+                                self.directory
+                                / f"{RECALL_Q_SPOOL_PREFIX}{pair_id:08d}"
+                                f"{RECALL_Q_SPOOL_SUFFIX}"
+                            )
+                            data.pair_spools.append(spool_path)
+                            spool_handles[pair_id] = spool_path.open("wb")
+                        spool_handles[pair_id].write(
+                            RECALL_Q_STRUCT.pack(at, evidence_index)
+                        )
+
+                lot_index += 1
+
+            if lot_index == 0:
+                raise ValueError("lots must contain 1 to 120,000 entries")
+            data.lot_count = lot_index
+            data.ev_starts.append(len(data.ev_fail))
+        finally:
+            for handle in spool_handles.values():
+                handle.close()
+        return data
+
+    # -- history judging -------------------------------------------------
+
+    def _judge_all(self, data, sources, bound, issued, through):
+        """Judge every queried pair against the pinned frozen history."""
+        for pair_id, (instrument, channel) in enumerate(data.pair_keys):
+            spool_path = data.pair_spools[pair_id]
+            queries = _RecallPairQueries.load_spool(spool_path)
+            try:
+                self._judge_pair(
+                    queries, instrument, channel,
+                    sources, bound, issued, through, data,
+                )
+            finally:
+                # The per-pair query spool is consumed; remove it now so the
+                # working volume never holds all point payloads at once.
+                try:
+                    spool_path.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def _judge_pair(self, queries, instrument, channel, sources,
+                    bound, issued, through, data):
+        """Replay one pair's revisions and fill baseline/first-failure data.
+
+        The snapshot (when present) is the folded effective state at ``bound``;
+        segment sources are replayed in ascending sequence order.  At the
+        ``issued`` boundary every query must have exactly one covering
+        non-withdrawn revision; each later boundary through ``through`` is the
+        first candidate failure sequence for any point that becomes uncovered,
+        ambiguous, or carries a different unique correction.
+        """
+        state = {}
+        snapshot = sources[0] if sources and sources[0].snapshot else None
+        segment_sources = [source for source in sources if not source.snapshot]
+
+        if snapshot is not None:
+            for _sequence, inst, ch, calibration, start, stop, ppm in snapshot.records():
+                if inst == instrument and ch == channel:
+                    state[calibration] = (start, stop, ppm)
+
+        if issued == bound:
+            # Includes bound == 0 with no snapshot: the empty view at 0.
+            self._evaluate_layer(
+                queries, state, issued, baseline=True, data=data,
+                instrument=instrument, channel=channel,
+            )
+
+        for source in segment_sources:
+            sequence = source.sequence
+            for _seq, inst, ch, calibration, start, stop, ppm in source.records():
+                if inst == instrument and ch == channel:
+                    # Last revision of this calibration identity replaces the
+                    # entire interval and adjustment (ppm None withdraws it).
+                    state[calibration] = (start, stop, ppm)
+            if sequence == issued:
+                self._evaluate_layer(
+                    queries, state, sequence, baseline=True, data=data,
+                    instrument=instrument, channel=channel,
+                )
+            elif sequence > issued:
+                self._evaluate_layer(
+                    queries, state, sequence, baseline=False, data=data,
+                    instrument=instrument, channel=channel,
+                )
+
+    def _evaluate_layer(self, queries, state, sequence, *, baseline, data,
+                        instrument, channel):
+        """Evaluate all of one pair's query times at one publication boundary."""
+        # Difference events for the currently effective non-withdrawn
+        # intervals: +count/+ppm at start, -count/-ppm at the half-open stop.
+        events = []
+        for start, stop, ppm in state.values():
+            if ppm is not None:
+                events.append((start, 1, ppm))
+                events.append((stop, -1, -ppm))
+        events.sort(key=lambda event: event[0])
+
+        coordinates = []
+        cumulative_count = array("i")
+        cumulative_sum = array("q")
+        active_count = 0
+        active_sum = 0
+        position = 0
+        event_count = len(events)
+        while position < event_count:
+            coordinate = events[position][0]
+            delta_count = 0
+            delta_sum = 0
+            while (position < event_count
+                   and events[position][0] == coordinate):
+                _x, count_delta, sum_delta = events[position]
+                delta_count += count_delta
+                delta_sum += sum_delta
+                position += 1
+            active_count += delta_count
+            active_sum += delta_sum
+            coordinates.append(coordinate)
+            cumulative_count.append(active_count)
+            cumulative_sum.append(active_sum)
+
+        for query_index in range(len(queries.at)):
+            at = queries.at[query_index]
+            boundary = bisect_right(coordinates, at)
+            if boundary == 0:
+                cover_count = 0
+                correction_sum = 0
+            else:
+                cover_count = cumulative_count[boundary - 1]
+                correction_sum = cumulative_sum[boundary - 1]
+
+            if baseline:
+                if cover_count != 1:
+                    evidence_index = queries.evidence[query_index]
+                    lot_index = bisect_right(data.ev_starts, evidence_index) - 1
+                    lot_id = data.lot_ids[lot_index] if 0 <= lot_index < data.lot_count else -1
+                    raise ValueError((
+                        f"issued view {sequence} does not give a unique correction "
+                        f"for lot {lot_id} point {instrument}/{channel} at {at} "
+                        f"(cover count {cover_count})"
+                    ))
+                queries.base_ppm[query_index] = correction_sum
+            elif not queries.failed[query_index]:
+                base_correction = queries.base_ppm[query_index]
+                # With exactly one cover the prefix sum is that revision's ppm;
+                # identity or sequence changes with the same unique ppm are
+                # explicitly not a failure.
+                if cover_count != 1 or correction_sum != base_correction:
+                    queries.failed[query_index] = 1
+                    evidence_index = queries.evidence[query_index]
+                    previous = data.ev_fail[evidence_index]
+                    if previous == 0 or sequence < previous:
+                        data.ev_fail[evidence_index] = sequence
+
+    # -- result table and disposition ------------------------------------
+
+    def _action_for(self, data, lot_index):
+        """Return ``(tag, backup_i, backup_j)`` for one lot."""
+        start = data.ev_starts[lot_index]
+        count = data.ev_starts[lot_index + 1] - start
+
+        # The issued evidence is evidence slot zero.
+        if data.ev_fail[start] == 0:
+            return RECALL_TAG_RETAIN, RECALL_PAIR_ABSENT, RECALL_PAIR_ABSENT
+
+        backup_count = count - 1
+        for i in range(backup_count):
+            evidence_i = start + 1 + i
+            if data.ev_fail[evidence_i] != 0:
+                continue
+            instrument_i0 = data.ev_instruments[2 * evidence_i]
+            instrument_i1 = data.ev_instruments[2 * evidence_i + 1]
+            for j in range(i + 1, backup_count):
+                evidence_j = start + 1 + j
+                if data.ev_fail[evidence_j] != 0:
+                    continue
+                instrument_j0 = data.ev_instruments[2 * evidence_j]
+                instrument_j1 = data.ev_instruments[2 * evidence_j + 1]
+                # The two evidences together must name four distinct gauges.
+                if len({instrument_i0, instrument_i1,
+                        instrument_j0, instrument_j1}) == 4:
+                    # Ascending i then ascending j yields the lexicographically
+                    # smallest usable pair with i < j.
+                    return RECALL_TAG_LAB, i, j
+        return RECALL_TAG_QUARANTINE, RECALL_PAIR_ABSENT, RECALL_PAIR_ABSENT
+
+    def _write_data_table(self, data):
+        """Pack every lot's impact tuple and action into the fixed table."""
+        temporary = None
+        digest = sha256()
+        total_bytes = 0
+        try:
+            with NamedTemporaryFile(
+                    dir=self.directory,
+                    prefix=RECALL_TEMP_PREFIX + "data-",
+                    suffix=RECALL_TEMP_SUFFIX, delete=False) as file:
+                temporary = Path(file.name)
+                for lot_index in range(data.lot_count):
+                    start = data.ev_starts[lot_index]
+                    end = data.ev_starts[lot_index + 1]
+                    evidence_count = end - start
+                    impacts = [0] * RECALL_MAX_EVIDENCE
+                    for slot in range(evidence_count):
+                        impacts[slot] = data.ev_fail[start + slot]
+                    tag, pair_i, pair_j = self._action_for(data, lot_index)
+                    record = RECALL_RECORD_STRUCT.pack(
+                        data.lot_ids[lot_index], evidence_count,
+                        *impacts, tag, pair_i, pair_j,
+                    )
+                    file.write(record)
+                    digest.update(record)
+                    total_bytes += len(record)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, self.data_path)
+            temporary = None
+            self._fsync_directory(self.directory)
+            return digest.hexdigest(), total_bytes
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    # -- queries ----------------------------------------------------------
+
+    def _lookup(self, lot):
+        report = self._report
+        handle = self._data_handle
+        if report is None or handle is None:
+            return None
+        if type(lot) is not int or type(lot) is bool or not 1 <= lot <= RECALL_LOT_MAX:
+            return None
+
+        count = report["lot_count"]
+        record_size = report["record_size"]
+        low, high = 0, count
+        while low < high:
+            middle = (low + high) // 2
+            handle.seek(middle * record_size)
+            prefix = handle.read(4)
+            if len(prefix) != 4:
+                raise CorruptCatalog("recall data table truncated")
+            middle_lot = struct.unpack("<I", prefix)[0]
+            if middle_lot < lot:
+                low = middle + 1
+            elif middle_lot > lot:
+                high = middle
+            else:
+                handle.seek(middle * record_size)
+                record = handle.read(record_size)
+                if len(record) != record_size:
+                    raise CorruptCatalog("recall data record truncated")
+                return RECALL_RECORD_STRUCT.unpack(record)
+        return None
+
+    def impact(self, lot):
+        """Return the per-evidence first-failure sequence tuple for a lot.
+
+        Each entry is a publication sequence in ``(issued, through]`` or
+        ``None`` when that evidence never failed.  Returns ``None`` when the
+        report is not committed or the lot number is unknown.
+        """
+        record = self._lookup(lot)
+        if record is None:
+            return None
+        evidence_count = record[1]
+        slots = record[2:2 + RECALL_MAX_EVIDENCE]
+        return tuple(None if sequence == 0 else sequence
+                     for sequence in slots[:evidence_count])
+
+    def action(self, lot):
+        """Return the warehouse disposition for a lot, or ``None``."""
+        record = self._lookup(lot)
+        if record is None:
+            return None
+        tag = record[7]
+        if tag == RECALL_TAG_RETAIN:
+            return ("retain", ())
+        if tag == RECALL_TAG_LAB:
+            return ("lab", (record[8], record[9]))
+        return ("quarantine", ())
