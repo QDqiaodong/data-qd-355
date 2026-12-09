@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass
 import fcntl
+import heapq
 from hashlib import sha256
 import json
 import os
@@ -243,6 +244,7 @@ class CalibrationCatalog:
         if any(first.key == second.key for first, second in zip(batch, batch[1:])):
             raise ValueError("a batch may contain only one revision per calibration")
         with self._publishing():
+            self._recover_handoff()
             segments = self._segments()
             name = uuid4().hex
             destination = self.directory / f"segment-{name}.jsonl"
@@ -525,6 +527,550 @@ class CalibrationCatalog:
             else:
                 fragments.append((left, right, witness))
         return "ok", fragments
+
+    # ------------------------------------------------------------------
+    # Offline calibration handoff: package export and local admission.
+    #
+    # Both directions are streaming so a package of up to 120,000 revisions
+    # never has to fit in a 64 MiB process.  The export merges the catalog's
+    # immutable segment (and fold snapshot) files with a bounded heap, and the
+    # admission spools parsed rows to a catalog-local temporary file before a
+    # single ordinary publication segment commits the accepted batch.
+    # ------------------------------------------------------------------
+
+    handoff_receipt_prefix = "handoff-receipt-"
+    handoff_intent_prefix = ".handoff-intent-"
+    handoff_spool_prefix = ".handoff-spool-"
+    handoff_temp_suffix = ".tmp"
+
+    def open_handoff(self, transfer_id, instrument, *, view, tick_ns):
+        """Open a read-only offline package bound to one source view.
+
+        The context manager yields a binary stream exposing ``read(n)``.  The
+        package is deterministic: identical inputs and view produce identical
+        bytes.  Files backing the requested view are opened before the manager
+        is entered, so a later publication or view retirement cannot disturb a
+        package that is still being read.
+        """
+        _handoff_validate_transfer(transfer_id)
+        if type(instrument) is not str or not instrument or len(instrument) > 100:
+            raise ValueError("invalid instrument name")
+        if type(view) is not int or type(view) is bool:
+            raise ValueError("view must be an integer publication sequence")
+        _handoff_validate_tick(tick_ns)
+
+        segments = self._segments()
+        latest = len(segments)
+        if view < 0 or view > latest:
+            raise ValueError("unknown publication sequence")
+        state = self._compact_state()
+        bound = state.keep_from if state is not None else 0
+        if view < bound:
+            raise ExpiredView(
+                f"publication view {view} is retired; the readable lower bound is {bound}"
+            )
+
+        # Open every backing file while holding both writer locks so no
+        # concurrent compact() can delete one of these inodes first.  The locks
+        # are released again before yielding; the open descriptors pin the
+        # data for the lifetime of the package even after retirement frees the
+        # directory entries.
+        with self._publishing(), self._compact_lock():
+            sources = []
+            try:
+                sources = self._handoff_sources(segments, view, state, instrument)
+            except BaseException:
+                # Close descriptors already pinned before the failing source.
+                for source in sources:
+                    source.close()
+                raise
+            return _HandoffReader(
+                transfer_id, instrument, view, tick_ns, sources
+            )
+
+    def _handoff_sources(self, segments, view, state, instrument):
+        sources = []
+        if state is not None:
+            sources.append(
+                _HandoffSource(
+                    self.directory
+                    / f"{self.compact_snapshot_prefix}{state.name}{self.compact_snapshot_suffix}",
+                    state.digest,
+                    state.count,
+                    instrument,
+                    snapshot=True,
+                )
+            )
+        bound = state.keep_from if state is not None else 0
+        for sequence, segment in enumerate(segments[bound:view], start=bound + 1):
+            sources.append(
+                _HandoffSource(
+                    self.directory / f"segment-{segment.name}.jsonl",
+                    segment.digest,
+                    segment.count,
+                    instrument,
+                    snapshot=False,
+                    sequence=sequence,
+                )
+            )
+        return sources
+
+    def _iter_effective(self, instrument, channel):
+        """Yield effective ``PublishedRevision`` items for a channel.
+
+        Withdrawals fold out and the last revision of every identity wins.  The
+        merge streams the same immutable files used by ``history`` without
+        materializing the channel's full history, and every backing file is
+        count- and digest-verified before the merge finishes.
+        """
+        segments = self._segments()
+        state = self._compact_state()
+        sources = self._handoff_sources(
+            segments, len(segments), state, instrument
+        )
+        try:
+            merged = heapq.merge(
+                *sources,
+                key=lambda item: item.revision.key,
+            )
+            current_identity = None
+            current = None
+            for item in merged:
+                revision = item.revision
+                if (revision.instrument, revision.channel) != (instrument, channel):
+                    continue
+                identity = (revision.channel, revision.calibration)
+                if current_identity is None or identity != current_identity:
+                    if current is not None and current.revision.adjustment_ppm is not None:
+                        yield current
+                    current_identity = identity
+                current = item
+            if current is not None and current.revision.adjustment_ppm is not None:
+                yield current
+        finally:
+            for source in sources:
+                source.close()
+
+    def accept_handoff(self, stream, instrument, *, tick_ns, routes, checkpoint=None):
+        """Admit an offline package into this catalog under local policy.
+
+        Returns ``("accepted", sequence)`` on success, ``("policy", None)``
+        when a revision cannot be represented, routed, windowed, or adjusted
+        within the local permit, and ``("conflict", None)`` when the batch or
+        the existing catalog contains an overlapping or identity-replacing
+        revision.  Policy failures take precedence.  Structural problems raise
+        ``ValueError``; damaged local catalog data raises ``CorruptCatalog``.
+        """
+        if not hasattr(stream, "read") or not callable(stream.read):
+            raise ValueError("stream must expose a binary read(n) method")
+        if type(instrument) is not str or not instrument or len(instrument) > 100:
+            raise ValueError("invalid instrument name")
+        _handoff_validate_tick(tick_ns)
+        route_map = _handoff_validate_routes(routes)
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError("checkpoint must be callable")
+
+        spool = NamedTemporaryFile(
+            dir=self.directory,
+            prefix=self.handoff_spool_prefix,
+            suffix=self.handoff_temp_suffix,
+            delete=False,
+        )
+        spool_path = Path(spool.name)
+        # An exclusive flock marks the spool live for its whole lifetime,
+        # including while this admission is parked without the writer lock.
+        # Recovery in another process can distinguish a live spool (lock
+        # contended) from a process-killed leftover (lock acquirable).
+        try:
+            fcntl.flock(spool.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            spool.close()
+            spool_path.unlink(missing_ok=True)
+            raise CorruptCatalog("cannot lock handoff spool") from error
+        try:
+            digest, header, policy_failed, _row_count = _handoff_parse_package(
+                stream, instrument, tick_ns, route_map, spool
+            )
+            spool.flush()
+            os.fsync(spool.fileno())
+        except BaseException:
+            spool.close()
+            spool_path.unlink(missing_ok=True)
+            raise
+        transfer_id = header[0]
+        tick_source = header[3]
+
+        # A previously admitted transfer short-circuits only after the complete
+        # package has been read and verified, so replay still pays the full
+        # parsing cost and the receipt cannot be guessed from a partial stream.
+        with self._publishing():
+            self._recover_handoff()
+            receipt = self._read_receipt(transfer_id)
+            if receipt is not None:
+                fingerprint = self._handoff_fingerprint(
+                    instrument, tick_ns, route_map, tick_source
+                )
+                if (receipt["digest"] != digest
+                        or receipt["fingerprint"] != fingerprint):
+                    raise ValueError(
+                        "handoff transfer id was already accepted with a "
+                        "different package or different receiver parameters"
+                    )
+                self._discard_handoff_spool(spool, spool_path)
+                return "accepted", receipt["sequence"]
+
+        # Policy judgments come from the package content alone and take
+        # precedence over every catalog-based conflict.
+        if policy_failed:
+            self._discard_handoff_spool(spool, spool_path)
+            return "policy", None
+
+        try:
+            # The complete package is durable and parsed, but nothing is
+            # visible in this catalog yet.  The lock is deliberately not held
+            # while parked, so other processes may query and publish.
+            if checkpoint is not None:
+                checkpoint("before_accept")
+
+            with self._publishing():
+                self._recover_handoff()
+
+                # Another process may have admitted this transfer while the
+                # checkpoint callback was parked.
+                receipt = self._read_receipt(transfer_id)
+                if receipt is not None:
+                    fingerprint = self._handoff_fingerprint(
+                        instrument, tick_ns, route_map, tick_source
+                    )
+                    if (receipt["digest"] != digest
+                            or receipt["fingerprint"] != fingerprint):
+                        raise ValueError(
+                            "handoff transfer id was already accepted with a "
+                            "different package or different receiver parameters"
+                        )
+                    return "accepted", receipt["sequence"]
+
+                # Admission uses the latest local records visible at commit
+                # time, including publications made while parked.
+                if self._handoff_conflict(spool_path):
+                    return "conflict", None
+
+                segment_name = uuid4().hex
+                segment_path = self.directory / f"segment-{segment_name}.jsonl"
+                segment_digest, count = self._handoff_commit_segment(
+                    spool_path, segment_path
+                )
+                intent = {
+                    "version": 1,
+                    "transfer_id": transfer_id,
+                    "digest": digest,
+                    "fingerprint": self._handoff_fingerprint(
+                        instrument, tick_ns, route_map, tick_source
+                    ),
+                    "segment": [segment_name, segment_digest, count],
+                }
+                intent_path = (
+                    self.directory
+                    / f"{self.handoff_intent_prefix}{transfer_id}.json"
+                )
+                self._commit_file(intent_path, [_line(intent)])
+
+                segments = self._segments()
+                segments.append(Segment(segment_name, segment_digest, count))
+                self._commit_file(
+                    self.catalog_path,
+                    [_line([1, [astuple(item) for item in segments]])],
+                )
+                sequence = len(segments)
+
+                receipt_doc = {
+                    "version": 1,
+                    "transfer_id": transfer_id,
+                    "sequence": sequence,
+                    "digest": digest,
+                    "fingerprint": intent["fingerprint"],
+                }
+                receipt_path = (
+                    self.directory
+                    / f"{self.handoff_receipt_prefix}{transfer_id}.json"
+                )
+                self._commit_file(receipt_path, [_line(receipt_doc)])
+                # Both the records and the receipt are durable and visible now.
+                try:
+                    intent_path.unlink()
+                except FileNotFoundError:
+                    pass
+                self._fsync_directory()
+        except BaseException:
+            self._discard_handoff_spool(spool, spool_path)
+            raise
+        else:
+            self._discard_handoff_spool(spool, spool_path)
+
+        # The observation point runs after visibility but before returning,
+        # without holding the writer lock: another process may open the catalog
+        # concurrently and observe exactly the committed state.
+        if checkpoint is not None:
+            checkpoint("after_accept")
+        return "accepted", sequence
+
+    def handoff_receipt(self, transfer_id):
+        """Return the local publication sequence of an admitted transfer."""
+        _handoff_validate_transfer(transfer_id)
+        with self._publishing():
+            self._recover_handoff()
+            receipt = self._read_receipt(transfer_id)
+        return None if receipt is None else receipt["sequence"]
+
+    def _discard_handoff_spool(self, spool, spool_path):
+        try:
+            spool.close()
+        finally:
+            spool_path.unlink(missing_ok=True)
+
+    def _handoff_fingerprint(self, instrument, tick_ns, route_map, tick_source):
+        routes = sorted(
+            (
+                source,
+                local,
+                start,
+                stop,
+                max_ppm,
+            )
+            for source, (local, start, stop, max_ppm) in route_map.items()
+        )
+        return _line([instrument, tick_ns, tick_source, routes]).hex()
+
+    def _read_receipt(self, transfer_id):
+        path = (
+            self.directory
+            / f"{self.handoff_receipt_prefix}{transfer_id}.json"
+        )
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise CorruptCatalog(f"cannot read handoff receipt {transfer_id}") from error
+        try:
+            doc = json.loads(raw)
+            if type(doc) is not dict or doc.get("version") != 1:
+                raise ValueError("unsupported handoff receipt")
+            if doc.get("transfer_id") != transfer_id:
+                raise ValueError("handoff receipt identity mismatch")
+            sequence = doc["sequence"]
+            digest = doc["digest"]
+            fingerprint = doc["fingerprint"]
+            if type(sequence) is not int or type(sequence) is bool or sequence < 1:
+                raise ValueError("invalid handoff receipt sequence")
+            if not _hex(digest, 64) or type(fingerprint) is not str or not fingerprint:
+                raise ValueError("invalid handoff receipt fingerprint")
+            return doc
+        except (ValueError, TypeError) as error:
+            raise CorruptCatalog(f"invalid handoff receipt {transfer_id}") from error
+
+    def _recover_handoff(self):
+        """Finish or roll back admissions interrupted around their commit.
+
+        A durable intent names the exact segment already staged for the
+        manifest.  If the segment is already published only the receipt remains
+        to be made durable; otherwise the manifest is extended once.  Either way
+        a resend after recovery observes the original receipt and never commits
+        a second segment.
+        """
+        # An admission killed by process exit (skipping ``finally`` blocks) can
+        # leave its parsed-row spool or a half-staged segment behind.  A live
+        # admission (including one parked without the writer lock in another
+        # process) holds an exclusive flock on its spool, so a spool whose lock
+        # is acquirable is a process-killed leftover and may be reaped; a
+        # contended spool belongs to a still-running admission and is left.
+        for spool_path in self.directory.glob(
+            f"{self.handoff_spool_prefix}*{self.handoff_temp_suffix}"
+        ):
+            try:
+                probe = spool_path.open("rb")
+            except FileNotFoundError:
+                continue
+            try:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    # Another live admission owns this spool.
+                    continue
+                spool_path.unlink(missing_ok=True)
+            finally:
+                probe.close()
+        for stage_path in self.directory.glob(".stage-handoff-*"):
+            stage_path.unlink(missing_ok=True)
+
+        for intent_path in sorted(
+            self.directory.glob(f"{self.handoff_intent_prefix}*.json")
+        ):
+            try:
+                doc = json.loads(intent_path.read_bytes())
+                if type(doc) is not dict or doc.get("version") != 1:
+                    raise ValueError("unsupported handoff intent")
+                transfer_id = doc["transfer_id"]
+                segment_name, segment_digest, count = doc["segment"]
+                if (not _hex(segment_name, 32) or not _hex(segment_digest, 64)
+                        or type(count) is not int or count < 1):
+                    raise ValueError("invalid handoff intent segment")
+                if not _hex(doc["digest"], 64):
+                    raise ValueError("invalid handoff intent digest")
+            except (ValueError, TypeError, OSError) as error:
+                raise CorruptCatalog("invalid handoff intent state") from error
+
+            existing = self._read_receipt(transfer_id)
+            if existing is not None:
+                intent_path.unlink(missing_ok=True)
+                continue
+
+            segments = self._segments()
+            names = {item.name for item in segments}
+            if segment_name not in names:
+                # The manifest never saw the segment; verify the staged file
+                # still matches the intent before publishing it exactly once.
+                segment_path = self.directory / f"segment-{segment_name}.jsonl"
+                if not segment_path.exists():
+                    raise CorruptCatalog(
+                        "handoff intent references a missing segment"
+                    )
+                digest = sha256()
+                verified = 0
+                with segment_path.open("rb") as handle:
+                    for line in handle:
+                        digest.update(line)
+                        verified += 1
+                if digest.hexdigest() != segment_digest or verified != count:
+                    raise CorruptCatalog("handoff segment failed recovery verification")
+                segments.append(Segment(segment_name, segment_digest, count))
+                self._commit_file(
+                    self.catalog_path,
+                    [_line([1, [astuple(item) for item in segments]])],
+                )
+                sequence = len(segments)
+            else:
+                sequence = next(
+                    index
+                    for index, item in enumerate(segments, 1)
+                    if item.name == segment_name
+                )
+
+            receipt_doc = {
+                "version": 1,
+                "transfer_id": transfer_id,
+                "sequence": sequence,
+                "digest": doc["digest"],
+                "fingerprint": doc["fingerprint"],
+            }
+            receipt_path = (
+                self.directory
+                / f"{self.handoff_receipt_prefix}{transfer_id}.json"
+            )
+            self._commit_file(receipt_path, [_line(receipt_doc)])
+            intent_path.unlink(missing_ok=True)
+            self._fsync_directory()
+
+    def _handoff_commit_segment(self, spool_path, segment_path):
+        """Copy converted, validated rows into an ordinary catalog segment."""
+        digest = sha256()
+        count = 0
+        temporary = None
+        try:
+            with NamedTemporaryFile(
+                dir=self.directory,
+                prefix=".stage-handoff-",
+                delete=False,
+            ) as target:
+                temporary = Path(target.name)
+                with spool_path.open("rb") as source:
+                    for line in source:
+                        digest.update(line)
+                        target.write(line)
+                        count += 1
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temporary, segment_path)
+            temporary = None
+            self._fsync_directory()
+            return digest.hexdigest(), count
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def _handoff_conflict(self, spool_path):
+        """Return True when the accepted batch clashes with local records.
+
+        Spool rows are emitted channel-contiguously, so the file is read in a
+        single pass and only one channel's incoming rows are held at a time;
+        memory is bounded by the largest single channel, never by the whole
+        package.
+        """
+        instrument = None
+        current_channel = None
+        group = []
+
+        def check(channel, rows):
+            intervals = sorted((row[3], row[4]) for row in rows)
+            # Incoming revisions on the same channel must be pairwise
+            # non-overlapping (touching half-open boundaries are allowed).
+            for (left_start, left_stop), (right_start, _right_stop) in zip(
+                intervals, intervals[1:]
+            ):
+                if right_start < left_stop:
+                    return True
+
+            effective = list(self._iter_effective(instrument, channel))
+
+            # A same-name identity that is still effective locally would be
+            # replaced; compare the two sorted name lists in linear time.
+            new_names = sorted({row[2] for row in rows})
+            old_names = sorted(
+                item.revision.calibration for item in effective
+            )
+            left = right = 0
+            while left < len(new_names) and right < len(old_names):
+                if new_names[left] == old_names[right]:
+                    return True
+                if new_names[left] < old_names[right]:
+                    left += 1
+                else:
+                    right += 1
+
+            # Incoming interval overlap against every currently effective local
+            # revision, including differently named calibrations.  Both lists
+            # are start-sorted and internally non-overlapping; scan the local
+            # intervals whose start precedes the incoming stop and test the
+            # half-open overlap predicate.
+            old_intervals = sorted(
+                (item.revision.start, item.revision.stop) for item in effective
+            )
+            for start, stop in intervals:
+                for old_start, old_stop in old_intervals:
+                    if old_start >= stop:
+                        break
+                    if start < old_stop:
+                        return True
+            return False
+
+        with spool_path.open("rb") as handle:
+            for line in handle:
+                row = json.loads(line)
+                # Revision tuple:
+                # (instrument, channel, calibration, start, stop, adjustment).
+                instrument = row[0]
+                channel = row[1]
+                if current_channel is None:
+                    current_channel = channel
+                if channel != current_channel:
+                    if check(current_channel, group):
+                        return True
+                    group = []
+                    current_channel = channel
+                group.append(row)
+        if current_channel is not None and check(current_channel, group):
+            return True
+        return False
 
     def plan_rechecks(self, instrument, channel, stream, requests, *, view):
         """Assign good stream measurement points to pending recheck requests.
@@ -1183,6 +1729,405 @@ _PLAN_TIME_VALUE_STRUCT = struct.Struct(">Qq")
 
 class _PlanBadRows(Exception):
     """A decoded frame's rows are empty, truncated, or have illegal ids."""
+
+
+# ---------------------------------------------------------------------------
+# Offline handoff package helpers
+#
+# The package is UTF-8 JSON Lines: a four-element header, zero or more six
+# element revisions sorted by (channel, calibration), and a closing
+# ["sha256", hex] line whose digest covers every preceding original byte.
+# Parsing is incremental and the admitted rows are spooled to disk so the
+# 120,000-revision acceptance case fits in a 64 MiB address-space process.
+# ---------------------------------------------------------------------------
+
+_HANDOFF_MAX_ROUTES = 8
+_HANDOFF_MAX_TRANSFER_LENGTH = 24
+_HANDOFF_MIN_TICK_NS = 1
+_HANDOFF_MAX_TICK_NS = 1_000_000
+_HANDOFF_INT64_MIN = -(1 << 63)
+_HANDOFF_INT64_MAX = (1 << 63) - 1
+_HANDOFF_READ_CHUNK = 1 << 16
+_HANDOFF_NAME_LIMIT = 100
+
+
+def _handoff_validate_transfer(transfer_id):
+    if type(transfer_id) is not str or not transfer_id:
+        raise ValueError("transfer id must be a nonempty string")
+    if len(transfer_id) > _HANDOFF_MAX_TRANSFER_LENGTH:
+        raise ValueError(
+            f"transfer id may contain at most {_HANDOFF_MAX_TRANSFER_LENGTH} characters"
+        )
+    try:
+        transfer_id.encode("ascii")
+    except UnicodeEncodeError as error:
+        raise ValueError("transfer id must contain only ASCII characters") from error
+    if (transfer_id in (".", "..")
+            or "/" in transfer_id or "\\" in transfer_id
+            or transfer_id.startswith(".")
+            or any(ord(char) < 32 or ord(char) == 127 for char in transfer_id)):
+        raise ValueError("transfer id is not a safe catalog identifier")
+
+
+def _handoff_validate_tick(tick_ns):
+    if type(tick_ns) is not int or type(tick_ns) is bool:
+        raise ValueError("tick_ns must be an integer")
+    if not _HANDOFF_MIN_TICK_NS <= tick_ns <= _HANDOFF_MAX_TICK_NS:
+        raise ValueError("tick_ns must be between 1 and 1000000 nanoseconds")
+
+
+def _handoff_validate_routes(routes):
+    if not isinstance(routes, dict) or not len(routes) <= _HANDOFF_MAX_ROUTES:
+        raise ValueError(
+            f"routes must be a dict of at most {_HANDOFF_MAX_ROUTES} entries"
+        )
+    normalized = {}
+    local_names = set()
+    for source, route in routes.items():
+        if type(source) is not str or not source or len(source) > _HANDOFF_NAME_LIMIT:
+            raise ValueError("invalid source channel name in routes")
+        if not isinstance(route, (list, tuple)) or len(route) != 4:
+            raise ValueError(
+                "each route must be (local channel, start, stop, max_ppm)"
+            )
+        local, start, stop, max_ppm = route
+        if type(local) is not str or not local or len(local) > _HANDOFF_NAME_LIMIT:
+            raise ValueError("invalid local channel name in routes")
+        if type(start) is not int or type(stop) is not int or not 0 <= start < stop:
+            raise ValueError("route window must follow 0 <= start < stop")
+        if type(max_ppm) is not int or type(max_ppm) is bool or max_ppm < 0:
+            raise ValueError("route max_ppm must be a nonnegative integer")
+        if local in local_names:
+            raise ValueError("local channels in routes must be distinct")
+        local_names.add(local)
+        normalized[source] = (local, start, stop, max_ppm)
+    return normalized
+
+
+def _handoff_convert(source_time, tick_source, tick_local):
+    """Convert a source-unit time to local units with exact physical instants."""
+    physical = source_time * tick_source
+    if not _HANDOFF_INT64_MIN <= physical <= _HANDOFF_INT64_MAX:
+        return None
+    if physical % tick_local != 0:
+        return None
+    local_time = physical // tick_local
+    if not _HANDOFF_INT64_MIN <= local_time <= _HANDOFF_INT64_MAX:
+        return None
+    return local_time
+
+
+class _HandoffSource:
+    """A verified, instrument-filtered iterator over one backing JSONL file.
+
+    The file descriptor is opened eagerly so that retiring (deleting) the
+    backing segment after the package opened cannot remove the pinned inode
+    while the package is still being read.
+    """
+
+    def __init__(self, path, digest, count, instrument, *, snapshot, sequence=None):
+        self.path = path
+        self.expected_digest = digest
+        self.expected_count = count
+        self.instrument = instrument
+        self.snapshot = snapshot
+        self.fixed_sequence = sequence
+        try:
+            self.handle = self.path.open("rb")
+        except OSError as error:
+            raise CorruptCatalog(
+                f"cannot open handoff source {self.path.name}: {error}"
+            ) from error
+        self.iterator = None
+        self.verified = False
+
+    def __iter__(self):
+        if self.iterator is None:
+            self.iterator = self._iter()
+        return self.iterator
+
+    def _iter(self):
+        digest = sha256()
+        previous_key = None
+        count = 0
+        try:
+            for line in self.handle:
+                digest.update(line)
+                if not line.endswith(b"\n"):
+                    raise ValueError("incomplete handoff source line")
+                envelope = json.loads(line)
+                if type(envelope) is not list:
+                    raise ValueError("expected a record array in handoff source")
+                if self.snapshot:
+                    if len(envelope) != 2 or type(envelope[0]) is not int:
+                        raise ValueError("invalid snapshot envelope")
+                    sequence, record_data = envelope
+                else:
+                    sequence = self.fixed_sequence
+                    record_data = envelope
+                record = Revision(*record_data)
+                if previous_key is not None and record.key <= previous_key:
+                    raise ValueError("handoff source record order")
+                previous_key = record.key
+                count += 1
+                if record.instrument == self.instrument:
+                    yield PublishedRevision(sequence, record)
+            if count != self.expected_count or digest.hexdigest() != self.expected_digest:
+                raise ValueError("handoff source length or digest mismatch")
+            self.verified = True
+        except (ValueError, TypeError, OSError) as error:
+            raise CorruptCatalog(
+                f"invalid handoff source {self.path.name}: {error}"
+            ) from error
+
+    def close(self):
+        if self.handle is not None:
+            self.handle.close()
+            self.handle = None
+
+
+class _HandoffReader:
+    """Binary ``read(n)`` view over one deterministically rendered package."""
+
+    def __init__(self, transfer_id, instrument, view, tick_ns, sources):
+        self.transfer_id = transfer_id
+        self.instrument = instrument
+        self.view = view
+        self.tick_ns = tick_ns
+        self.sources = sources
+        self._buffer = bytearray()
+        self._generator = None
+        self._closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+        return False
+
+    def _package_lines(self):
+        hasher = sha256()
+        merged = heapq.merge(
+            *self.sources,
+            key=lambda item: item.revision.key,
+        )
+        header = _line([self.transfer_id, self.instrument, self.view, self.tick_ns])
+        hasher.update(header)
+        yield header
+
+        current_identity = None
+        current = None
+
+        def emit(item):
+            revision = item.revision
+            if revision.adjustment_ppm is None:
+                return b""
+            row = [
+                item.sequence,
+                revision.channel,
+                revision.calibration,
+                revision.start,
+                revision.stop,
+                revision.adjustment_ppm,
+            ]
+            line = _line(row)
+            hasher.update(line)
+            return line
+
+        for item in merged:
+            identity = (item.revision.channel, item.revision.calibration)
+            if current_identity is None or identity != current_identity:
+                if current is not None:
+                    line = emit(current)
+                    if line:
+                        yield line
+                current_identity = identity
+            current = item
+        if current is not None:
+            line = emit(current)
+            if line:
+                yield line
+
+        # Exhausting every source runs its count/digest verification; the open
+        # descriptors stay valid until here even if the view was retired.
+        for source in self.sources:
+            source.close()
+        yield _line(["sha256", hasher.hexdigest()])
+
+    def read(self, size=-1):
+        if self._closed:
+            raise ValueError("cannot read from a closed handoff package")
+        if size is None or size == -1:
+            size = _HANDOFF_READ_CHUNK
+        if type(size) is not int or size < 0:
+            raise ValueError("read size must be a nonnegative integer")
+        if size == 0:
+            return b""
+        if self._generator is None:
+            self._generator = self._package_lines()
+        while len(self._buffer) < size:
+            try:
+                line = next(self._generator)
+            except StopIteration:
+                break
+            self._buffer.extend(line)
+        if not self._buffer:
+            return b""
+        piece = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return piece
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        for source in self.sources:
+            if source.handle is not None:
+                source.handle.close()
+
+
+class _HandoffLineStream:
+    """Incremental newline-delimited reader for a short-read binary stream."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.buffer = bytearray()
+        self.eof = False
+
+    def read_line(self):
+        while b"\n" not in self.buffer:
+            if self.eof:
+                if self.buffer:
+                    raise ValueError("handoff package ends without a newline")
+                return None
+            chunk = self.stream.read(_HANDOFF_READ_CHUNK)
+            if not chunk:
+                self.eof = True
+                continue
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise ValueError("handoff stream read returned non-binary data")
+            self.buffer.extend(chunk)
+        index = self.buffer.index(b"\n") + 1
+        line = bytes(self.buffer[:index])
+        del self.buffer[:index]
+        if not self.buffer and self.eof:
+            self.buffer = bytearray()
+        return line
+
+
+def _handoff_parse_package(stream, instrument, tick_local, route_map, spool):
+    """Read, verify, and policy-check one complete handoff package.
+
+    Converted, structurally valid rows are streamed straight into ``spool`` as
+    ordinary ``Revision`` JSON lines so a 120,000-revision package never has to
+    fit in memory.  Returns ``(digest, header, policy_failed, row_count)``.
+    Any structural problem raises ``ValueError``.
+    """
+    line_stream = _HandoffLineStream(stream)
+    hasher = sha256()
+
+    header_line = line_stream.read_line()
+    if header_line is None:
+        raise ValueError("empty handoff package")
+    hasher.update(header_line)
+    try:
+        header = json.loads(header_line)
+    except ValueError as error:
+        raise ValueError("invalid handoff package header") from error
+    if (type(header) is not list or len(header) != 4
+            or any(type(part) is not int for part in (header[2], header[3]))):
+        raise ValueError("invalid handoff package header")
+    transfer_id, header_instrument, view, tick_source = header
+    _handoff_validate_transfer(transfer_id)
+    if type(header_instrument) is not str or header_instrument != instrument:
+        raise ValueError("handoff package instrument does not match the receiver")
+    if type(view) is not int or type(view) is bool or view < 1:
+        raise ValueError("handoff package view must be a positive publication sequence")
+    _handoff_validate_tick(tick_source)
+
+    previous_key = None
+    policy_failed = False
+    row_count = 0
+
+    while True:
+        line = line_stream.read_line()
+        if line is None:
+            raise ValueError("truncated handoff package: missing digest line")
+        try:
+            data = json.loads(line)
+        except ValueError as error:
+            raise ValueError("invalid handoff package line") from error
+        if type(data) is list and len(data) == 2 and data[0] == "sha256":
+            if type(data[1]) is not str or not _hex(data[1], 64):
+                raise ValueError("invalid handoff digest line")
+            trailing = line_stream.read_line()
+            if trailing is not None or line_stream.buffer:
+                raise ValueError("handoff package contains bytes after the digest")
+            # The digest covers the preceding original bytes only; the digest
+            # line itself is not part of the hash input.
+            if hasher.hexdigest() != data[1]:
+                raise ValueError("handoff package digest mismatch")
+            break
+        hasher.update(line)
+
+        if type(data) is not list or len(data) != 6:
+            raise ValueError("each handoff revision must contain six fields")
+        sequence, channel, calibration, start, stop, ppm = data
+        if (type(sequence) is not int or type(sequence) is bool
+                or not 1 <= sequence <= view):
+            raise ValueError("handoff revision sequence must be between 1 and view")
+        if type(channel) is not str or not channel or len(channel) > _HANDOFF_NAME_LIMIT:
+            raise ValueError("invalid channel name in handoff package")
+        if (type(calibration) is not str or not calibration
+                or len(calibration) > _HANDOFF_NAME_LIMIT):
+            raise ValueError("invalid calibration name in handoff package")
+        if (type(start) is not int or type(stop) is not int
+                or not 0 <= start < stop):
+            raise ValueError("invalid source calibration interval")
+        if type(ppm) is not int or type(ppm) is bool:
+            raise ValueError("handoff adjustment must be an integer ppm")
+        key = (channel, calibration)
+        if previous_key is not None and key < previous_key:
+            raise ValueError("handoff revisions must be sorted by channel and calibration")
+        # Rows arrive sorted by (channel, calibration), so a duplicate identity
+        # is necessarily adjacent and needs no retained identity set.
+        if key == previous_key:
+            raise ValueError("handoff package contains a duplicated identity")
+        previous_key = key
+        row_count += 1
+
+        route = route_map.get(channel)
+        if route is None:
+            # No local mapping: a policy rejection, and nothing to convert.
+            policy_failed = True
+            continue
+
+        local_channel, window_start, window_stop, max_ppm = route
+        local_start = _handoff_convert(start, tick_source, tick_local)
+        local_stop = _handoff_convert(stop, tick_source, tick_local)
+        if local_start is None or local_stop is None or local_start >= local_stop:
+            policy_failed = True
+        elif not (window_start <= local_start and local_stop <= window_stop):
+            policy_failed = True
+        if abs(ppm) > max_ppm:
+            policy_failed = True
+
+        # Structural validity does not depend on the policy outcome.  Converted
+        # values are retained for the (later, possibly successful) commit; a
+        # policy failure makes the whole transfer return before they are used.
+        spool.write(_line([
+            instrument,
+            local_channel,
+            calibration,
+            local_start if local_start is not None else 0,
+            local_stop if local_stop is not None else 1,
+            ppm,
+        ]))
+
+    if row_count == 0:
+        raise ValueError("empty handoff package: no revisions were transferred")
+    return hasher.hexdigest(), header, policy_failed, row_count
 
 
 def _plan_validate_requests(instrument, channel, requests):
