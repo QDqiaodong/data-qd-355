@@ -2332,6 +2332,548 @@ def _plan_scan_frame(compressed, wanted):
     return None, found
 
 
+# ---------------------------------------------------------------------------
+# In-service inspection desk scheduling and power-on interlocking.
+#
+# The desk owns a durable manifest (one JSON document, atomically replaced)
+# describing which work orders have been issued and which have finished.
+# A POSIX flock serializes power-on state changes across processes while the
+# read-only plan takes a shared lock so several planners can observe one
+# consistent station state together with one calibration publication view.
+# Calibration judgments always go through the supplied CalibrationCatalog, so
+# its digest verification, view retirement, and publication rules apply.
+# ---------------------------------------------------------------------------
+
+DESK_MANIFEST_NAME = "inspection-desk.json"
+DESK_REGISTRY_NAME = "inspection-registry.json"
+DESK_LOCK_NAME = "inspection-desk.lock"
+DESK_MAX_JOBS = 10
+DESK_MAX_OPTIONS = 4
+DESK_MAX_TIME = 1_000_000_000
+DESK_NAME_LIMIT = 100
+
+
+def _desk_validate_name(value, label):
+    if type(value) is not str or not value or len(value) > DESK_NAME_LIMIT:
+        raise ValueError(f"invalid {label} name")
+
+
+def _desk_validate_jobs(jobs):
+    """Validate and normalize the ordered work order list."""
+    if not isinstance(jobs, (list, tuple)) or not 1 <= len(jobs) <= DESK_MAX_JOBS:
+        raise ValueError(f"jobs must contain 1 to {DESK_MAX_JOBS} work orders")
+    normalized = []
+    job_names = set()
+    for entry in jobs:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+            raise ValueError("each work order must be (job, duration, options)")
+        job, duration, options = entry
+        _desk_validate_name(job, "job")
+        if job in job_names:
+            raise ValueError("work order names must be distinct")
+        job_names.add(job)
+        if type(duration) is not int or duration <= 0 or duration > DESK_MAX_TIME:
+            raise ValueError("duration must be a positive integer not exceeding 1e9")
+        if not isinstance(options, (list, tuple)) or not 1 <= len(options) <= DESK_MAX_OPTIONS:
+            raise ValueError(
+                f"each work order must offer 1 to {DESK_MAX_OPTIONS} candidates"
+            )
+        normalized_options = []
+        seen_candidates = set()
+        for option in options:
+            if not isinstance(option, (list, tuple)) or len(option) != 5:
+                raise ValueError(
+                    "each candidate must be (station, instrument, channel, start, max_ppm)"
+                )
+            station, instrument, channel, start, max_ppm = option
+            _desk_validate_name(station, "station")
+            _desk_validate_name(instrument, "instrument")
+            _desk_validate_name(channel, "channel")
+            if type(start) is not int or not 0 <= start <= DESK_MAX_TIME:
+                raise ValueError("candidate start must be an integer in [0, 1e9]")
+            if type(max_ppm) is not int or type(max_ppm) is bool or max_ppm < 0:
+                raise ValueError("max_ppm must be a nonnegative integer")
+            candidate = (station, instrument, channel, start, max_ppm)
+            if candidate in seen_candidates:
+                raise ValueError("a work order's candidates must be distinct")
+            seen_candidates.add(candidate)
+            normalized_options.append(list(candidate))
+        normalized.append([job, duration, normalized_options])
+    return normalized
+
+
+def _desk_effective_intervals(history):
+    """The effective (withdrawal-folded, last-revision-wins) interval set."""
+    current = {}
+    for published in history:
+        current[published.revision.calibration] = published
+    intervals = []
+    for published in current.values():
+        revision = published.revision
+        if revision.adjustment_ppm is not None:
+            intervals.append(
+                (revision.start, revision.stop, revision.adjustment_ppm)
+            )
+    return intervals
+
+
+def _desk_window_feasible(catalog, instrument, channel, start, stop,
+                          max_ppm, view, cache):
+    """True when one unique in-limit effective calibration covers the window.
+
+    Every integer time in the half-open ``[start, stop)`` window must resolve
+    to exactly one effective non-withdrawn revision whose adjustment absolute
+    value stays within ``max_ppm``.  Ambiguous coverage, an uncovered time, or
+    an out-of-limit adjustment makes the candidate unusable.  ``cache``
+    memoizes the effective intervals per channel so one plan/begin call reads
+    each catalog channel only once.
+    """
+    key = (instrument, channel)
+    intervals = cache.get(key)
+    if intervals is None:
+        history = catalog.history(instrument, channel, view=view)
+        intervals = _desk_effective_intervals(history)
+        cache[key] = intervals
+    # Only in-limit revisions overlapping the window can cover it.  An
+    # overlapping out-of-limit revision is simply unusable, so it is treated
+    # as absent rather than counted as a second cover.  Each clipped interval
+    # contributes a +1 at its start and a -1 at its half-open end.
+    events = {}
+    for left, right, adjustment_ppm in intervals:
+        if abs(adjustment_ppm) > max_ppm:
+            continue
+        clipped_left = max(left, start)
+        clipped_right = min(right, stop)
+        if clipped_left < clipped_right:
+            events[clipped_left] = events.get(clipped_left, 0) + 1
+            events[clipped_right] = events.get(clipped_right, 0) - 1
+    # Walk every nonempty segment in boundary order.  The active-cover count
+    # on each segment inside the window must be exactly one: zero means an
+    # uncovered time piece and two or more means ambiguous coverage.
+    active = 0
+    previous = start
+    for boundary in sorted(events):
+        if boundary > previous and previous < stop:
+            if active != 1:
+                return False
+        active += events[boundary]
+        previous = max(previous, boundary)
+    return previous >= stop and active == 0
+
+
+class InspectionDesk:
+    """Durable scheduling and power-on interlock for shared inspection desks.
+
+    The same directory may be opened by several processes using the identical
+    work order; a mismatching order or an invalid argument raises
+    ``ValueError``.  Every desk opened against one catalog coordinates through
+    a catalog-global occupancy registry, so a station or gauge can never be
+    held by running trials in two different desk directories at once.  Each
+    desk directory keeps only its validated work order; the registry (its
+    issues and completions) lives next to the catalog under its own file lock.
+    ``plan`` takes a shared snapshot while ``begin`` / ``finish`` serialize
+    exclusively, and no lock is held across either checkpoint observation.
+    """
+
+    def __init__(self, catalog, directory, jobs):
+        if not isinstance(catalog, CalibrationCatalog):
+            raise ValueError("catalog must be a CalibrationCatalog")
+        self.catalog = catalog
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        # The registry key identifies a work order within one desk directory;
+        # the resolved absolute path makes the same desk stable across reopen
+        # while keeping identically named jobs in different desks distinct.
+        self.desk_id = str(self.directory.resolve())
+        self.jobs = _desk_validate_jobs(jobs)
+        self.job_index = {entry[0]: index for index, entry in enumerate(self.jobs)}
+        self.config_path = self.directory / DESK_MANIFEST_NAME
+        # Shared, catalog-global coordination state.
+        self.registry_path = self.catalog.directory / DESK_REGISTRY_NAME
+        self.registry_lock_path = self.catalog.directory / DESK_LOCK_NAME
+        with self._registry_lock(fcntl.LOCK_EX):
+            if self.config_path.exists():
+                config = self._read_config()
+                if config.get("jobs") != self.jobs:
+                    raise ValueError(
+                        "InspectionDesk work order differs from the existing directory"
+                    )
+            else:
+                self._atomic_write(
+                    self.config_path,
+                    {"version": 1, "jobs": self.jobs},
+                    self.directory,
+                )
+            if not self.registry_path.exists():
+                self._atomic_write(
+                    self.registry_path,
+                    {"version": 1, "issued": {}, "finished": []},
+                    self.catalog.directory,
+                )
+
+    # -- persistence and locking -----------------------------------------
+
+    @contextmanager
+    def _registry_lock(self, operation):
+        with self.registry_lock_path.open("ab") as lock_file:
+            fcntl.flock(lock_file, operation)
+            yield
+
+    @staticmethod
+    def _fsync_directory(directory):
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    def _atomic_write(self, destination, document, directory):
+        temporary = None
+        try:
+            with NamedTemporaryFile(
+                dir=directory, prefix=".stage-desk-", delete=False
+            ) as file:
+                temporary = Path(file.name)
+                file.write(_line(document))
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, destination)
+            temporary = None
+            self._fsync_directory(directory)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def _read_config(self):
+        try:
+            document = json.loads(self.config_path.read_bytes())
+        except OSError as error:
+            raise CorruptCatalog("cannot read inspection-desk.json") from error
+        except ValueError as error:
+            raise CorruptCatalog("invalid inspection-desk.json") from error
+        if type(document) is not dict or document.get("version") != 1:
+            raise CorruptCatalog("unsupported inspection desk config")
+        if not isinstance(document.get("jobs"), list):
+            raise CorruptCatalog("invalid inspection desk config structure")
+        return document
+
+    def _read_registry(self):
+        try:
+            document = json.loads(self.registry_path.read_bytes())
+        except OSError as error:
+            raise CorruptCatalog("cannot read the inspection registry") from error
+        except ValueError as error:
+            raise CorruptCatalog("invalid inspection registry") from error
+        if type(document) is not dict or document.get("version") != 1:
+            raise CorruptCatalog("unsupported inspection registry")
+        if (not isinstance(document.get("issued"), dict)
+                or not isinstance(document.get("finished"), list)):
+            raise CorruptCatalog("invalid inspection registry structure")
+        return document
+
+    def _write_registry(self, registry):
+        self._atomic_write(
+            self.registry_path, registry, self.catalog.directory
+        )
+
+    def _issue_key(self, job):
+        """Registry key for one work order in this desk directory."""
+        return f"{self.desk_id}\0{job}"
+
+    def _running(self, registry):
+        """Issued records that have not been confirmed finished."""
+        finished = set(registry["finished"])
+        return {
+            key: record
+            for key, record in registry["issued"].items()
+            if key not in finished
+        }
+
+    # -- planning --------------------------------------------------------
+
+    def plan(self, now):
+        """Return ``(view, choices)`` for one consistent planning snapshot.
+
+        Only jobs not yet powered on are scheduled.  A candidate is usable
+        when it starts no earlier than ``now``, its whole measurement window
+        has unique in-limit calibration coverage in the current view, and its
+        station/instrument conflicts neither a running trial (in any desk on
+        this catalog) nor another selected candidate whose window overlaps.
+        The selection first maximizes the number of scheduled jobs and then is
+        lexicographically smallest with ``None`` ordered after every index.
+        """
+        if type(now) is not int or type(now) is bool or not 0 <= now <= DESK_MAX_TIME:
+            raise ValueError("now must be an integer in [0, 1e9]")
+        with self._registry_lock(fcntl.LOCK_SH):
+            registry = self._read_registry()
+            # One publication view governs every calibration judgment in this
+            # call; current_view() reads the catalog manifest without its
+            # writer lock, so concurrent publishers remain safe.
+            view = self.catalog.current_view()
+            running = self._running(registry)
+            occupied_stations = {record["station"] for record in running.values()}
+            occupied_instruments = {
+                record["instrument"] for record in running.values()
+            }
+
+            cache = {}
+            nodes = []
+            for job_index, (job, duration, options) in enumerate(self.jobs):
+                if self._issue_key(job) in registry["issued"]:
+                    # Already powered on (running or finished): never rescheduled.
+                    nodes.append(None)
+                    continue
+                feasible = []
+                for option_index, candidate in enumerate(options):
+                    station, instrument, channel, start, max_ppm = candidate
+                    if start < now:
+                        continue
+                    if station in occupied_stations or instrument in occupied_instruments:
+                        # A running trial keeps its desk and gauge until the
+                        # actual completion, even past its planned end time.
+                        continue
+                    if not _desk_window_feasible(
+                        self.catalog, instrument, channel, start,
+                        start + duration, max_ppm, view, cache,
+                    ):
+                        continue
+                    feasible.append((option_index, candidate))
+                nodes.append(feasible)
+
+            offsets, conflict_masks = self._build_conflict_masks(nodes)
+            upper_bound = sum(1 for feasible in nodes if feasible is not None and feasible)
+            best = {"choices": None, "count": -1}
+            self._plan_search(
+                nodes, offsets, conflict_masks, 0, 0, 0, [], upper_bound, best
+            )
+            return view, tuple(best["choices"])
+
+    def _build_conflict_masks(self, nodes):
+        """For every candidate global bit, the OR of global bits it blocks.
+
+        Two candidates conflict when their measurement windows overlap and
+        they share a station or an instrument (different channels of one
+        instrument are still mutually exclusive).  Candidate ``(i, j)`` owns a
+        bit indexed by its feasible-list position; with at most 10 jobs and 4
+        candidates the whole mask fits in one Python integer.
+        """
+        offsets = []
+        total = 0
+        for feasible in nodes:
+            offsets.append(total)
+            # Only feasible candidates occupy a global bit; None/already-on
+            # nodes contribute none, and infeasible option indices leave no
+            # gap because the bit space is indexed by feasible-list position.
+            if feasible is not None:
+                total += len(feasible)
+        masks = {}
+        for i, feasible_i in enumerate(nodes):
+            if feasible_i is None:
+                continue
+            duration_i = self.jobs[i][1]
+            for position_i, (j, option_j) in enumerate(feasible_i):
+                station_j, instrument_j, _ch_j, start_j, _ppm_j = option_j
+                stop_j = start_j + duration_i
+                blocked = 0
+                for h, feasible_h in enumerate(nodes):
+                    if feasible_h is None:
+                        continue
+                    duration_h = self.jobs[h][1]
+                    for position_h, (k, option_k) in enumerate(feasible_h):
+                        station_k, instrument_k, _ch_k, start_k, _ppm_k = option_k
+                        stop_k = start_k + duration_h
+                        overlaps = start_k < stop_j and start_j < stop_k
+                        if overlaps and (
+                            station_k == station_j or instrument_k == instrument_j
+                        ):
+                            blocked |= 1 << (offsets[h] + position_h)
+                masks[(i, j)] = blocked
+        return offsets, masks
+
+    def _plan_search(self, nodes, offsets, conflict_masks, index,
+                     blocked_mask, scheduled, partial, upper_bound, best):
+        if best["count"] == upper_bound:
+            return
+        if index == len(nodes):
+            if scheduled > best["count"]:
+                best["count"] = scheduled
+                best["choices"] = list(partial)
+            return
+        feasible = nodes[index]
+        if feasible is None:
+            # Already powered on: reported as None and never rescheduled.
+            partial.append(None)
+            self._plan_search(
+                nodes, offsets, conflict_masks, index + 1, blocked_mask,
+                scheduled, partial, upper_bound, best,
+            )
+            partial.pop()
+            return
+
+        base = offsets[index]
+        # Candidate indices ascending first so the first optimum found is the
+        # lexicographically smallest tuple; None (skip) is explored last.
+        for position, (option_index, _candidate) in enumerate(feasible):
+            global_bit = base + position
+            if blocked_mask & (1 << global_bit):
+                continue
+            partial.append(option_index)
+            self._plan_search(
+                nodes, offsets, conflict_masks, index + 1,
+                blocked_mask | conflict_masks[(index, option_index)],
+                scheduled + 1, partial, upper_bound, best,
+            )
+            partial.pop()
+            if best["count"] == upper_bound:
+                return
+        partial.append(None)
+        self._plan_search(
+            nodes, offsets, conflict_masks, index + 1, blocked_mask,
+            scheduled, partial, upper_bound, best,
+        )
+        partial.pop()
+
+    # -- power-on interlock ---------------------------------------------
+
+    def begin(self, job, option, now, *, checkpoint=None):
+        """Issue one power-on request or report why it cannot be granted.
+
+        Returns ``("started", view)`` on the first durable issue,
+        ``("busy", None)`` when the station or instrument is held by a running
+        trial, or ``("calibration", None)`` when the full window is not backed
+        by unique in-limit calibration in the latest view.  Occupancy is
+        judged before calibration and a rejection reserves nothing.  The same
+        request replayed after issue returns the original view without taking
+        resources again.  ``ValueError`` covers bad arguments, a time
+        mismatch, or changing candidate for an already-started work order.
+        """
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError("checkpoint must be callable")
+        if type(job) is not str:
+            raise ValueError("invalid job name")
+        job_index = self.job_index.get(job)
+        if job_index is None:
+            raise ValueError("unknown work order")
+        if type(option) is not int or type(option) is bool or not 0 <= option < DESK_MAX_OPTIONS:
+            raise ValueError("option must be a candidate index")
+        entry = self.jobs[job_index]
+        _job, duration, options = entry
+        if option >= len(options):
+            raise ValueError("option must be a candidate index")
+        candidate = options[option]
+        station, instrument, channel, start, max_ppm = candidate
+        if type(now) is not int or type(now) is bool or not 0 <= now <= DESK_MAX_TIME:
+            raise ValueError("now must be an integer in [0, 1e9]")
+        if now != start:
+            raise ValueError("the first issue requires now to equal the candidate start")
+
+        # Phase 1: validate under the exclusive registry lock, then release it
+        # for the pending observation point so other processes can publish,
+        # plan, and issue concurrently while the callback is parked.
+        issue_key = self._issue_key(job)
+        with self._registry_lock(fcntl.LOCK_EX):
+            registry = self._read_registry()
+            existing = registry["issued"].get(issue_key)
+            if existing is not None:
+                if existing["option"] != option:
+                    raise ValueError(
+                        "an already started work order cannot switch candidates"
+                    )
+                # Idempotent replay: return the original witnessed view even if
+                # the trial finished or that view has since been retired.
+                return "started", existing["view"]
+            verdict, view = self._guarded_verdict(
+                registry, station, instrument, channel, start,
+                start + duration, max_ppm,
+            )
+            if verdict != "ok":
+                # Occupancy/calibration rejection reserves no resource.
+                return verdict, None
+
+        # The request is still unissued here and no lock is held.  If this
+        # process terminates during the callback no power-on right exists.
+        if checkpoint is not None:
+            checkpoint("pending")
+
+        # Phase 2: re-acquire the lock and re-observe everything.  Another
+        # process may have won the resource or a new overlapping calibration
+        # may have been published while the callback was parked.
+        with self._registry_lock(fcntl.LOCK_EX):
+            registry = self._read_registry()
+            if issue_key in registry["issued"]:
+                record = registry["issued"][issue_key]
+                if record["option"] != option:
+                    raise ValueError(
+                        "an already started work order cannot switch candidates"
+                    )
+                return "started", record["view"]
+            verdict, view = self._guarded_verdict(
+                registry, station, instrument, channel, start,
+                start + duration, max_ppm,
+            )
+            if verdict != "ok":
+                return verdict, None
+
+            record = {
+                "option": option,
+                "station": station,
+                "instrument": instrument,
+                "channel": channel,
+                "start": start,
+                "stop": start + duration,
+                "max_ppm": max_ppm,
+                "view": view,
+            }
+            issued = dict(registry["issued"])
+            issued[issue_key] = record
+            self._write_registry({
+                "version": 1,
+                "issued": issued,
+                "finished": registry["finished"],
+            })
+
+        # The issue is durable and visible to every other desk now, while this
+        # call has not returned yet and no lock is held.  Termination here
+        # leaves the issue and its occupancy in place for the next reopen.
+        if checkpoint is not None:
+            checkpoint("issued")
+        return "started", view
+
+    def _guarded_verdict(self, registry, station, instrument, channel,
+                        start, stop, max_ppm):
+        """Judge occupancy first, then full-window calibration at the latest view."""
+        for _name, record in self._running(registry).items():
+            if record["station"] == station or record["instrument"] == instrument:
+                return "busy", None
+        view = self.catalog.current_view()
+        cache = {}
+        if not _desk_window_feasible(
+            self.catalog, instrument, channel, start, stop,
+            max_ppm, view, cache,
+        ):
+            return "calibration", None
+        return "ok", view
+
+    def finish(self, job):
+        """Confirm the actual completion and release the held resources."""
+        if type(job) is not str or job not in self.job_index:
+            raise ValueError("unknown work order")
+        issue_key = self._issue_key(job)
+        with self._registry_lock(fcntl.LOCK_EX):
+            registry = self._read_registry()
+            if issue_key not in registry["issued"]:
+                raise ValueError("work order has not been powered on")
+            finished = list(registry["finished"])
+            if issue_key not in finished:
+                finished.append(issue_key)
+            self._write_registry({
+                "version": 1,
+                "issued": registry["issued"],
+                "finished": finished,
+            })
+        return None
+
+
 def _plan_best_assignments(feasible):
     """Lexicographically smallest minimum-recheck assignment.
 
